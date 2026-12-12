@@ -96,6 +96,31 @@ test("mapPlayer maps a subscribed Galaxy A06 and a never-subscribed device", () 
   assert.equal(never.subscribed, false);
 });
 
+test("mapPlayer handles the real GET /players list payload (no notification_types)", () => {
+  // Regression: the players LIST response omits notification_types, so
+  // Devices showed 0 subscribed while Overview showed 5/6. Subscription
+  // state in the list payload is invalid_identifier (false = subscribed).
+  const base = { device_type: 1, device_os: "14", game_version: "1.3.21",
+    language: "en", session_count: 3, last_active: 1765530000,
+    created_at: 1765270000, tags: {}, external_user_id: null };
+  const players = [
+    { ...base, id: "p1", device_model: "SM-A065F", country: "KE", identifier: "fcm-token-1", invalid_identifier: false },
+    { ...base, id: "p2", device_model: "SM-A065F", country: "KE", identifier: "fcm-token-2", invalid_identifier: false },
+    { ...base, id: "p3", device_model: "SM-A325F", country: "KE", identifier: "fcm-token-3", invalid_identifier: false },
+    { ...base, id: "p4", device_model: "SM-A055F", country: "TZ", identifier: "fcm-token-4", invalid_identifier: false },
+    { ...base, id: "p5", device_model: "SM-G973F", country: "TZ", identifier: "fcm-token-5", invalid_identifier: false },
+    { ...base, id: "p6", device_model: "SM-A065F", country: "TZ", identifier: null, invalid_identifier: true },
+  ];
+  const devices = players.map(mapPlayer);
+  assert.equal(devices.filter((d) => d.subscribed).length, 5);
+  assert.equal(devices.filter((d) => !d.subscribed).length, 1);
+  assert.equal(devices[5].invalid, true);
+  // CSV-style "t"/"f" flags and a tokenless record are never subscribed.
+  assert.equal(mapPlayer({ ...base, id: "p7", identifier: "tok", invalid_identifier: "f" }).subscribed, true);
+  assert.equal(mapPlayer({ ...base, id: "p8", identifier: "tok", invalid_identifier: "t" }).subscribed, false);
+  assert.equal(mapPlayer({ ...base, id: "p9", identifier: null, invalid_identifier: false }).subscribed, false);
+});
+
 test("collections, flags, automation, support, moderation, changelog, faq", async () => {
   const col = await call("/collections", { method: "POST",
     body: { name: "Weekend picks", titleIds: "a1, b2" } });

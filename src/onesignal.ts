@@ -117,8 +117,24 @@ function unixToIso(v: unknown): string | null {
   return n > 0 ? new Date(n * 1000).toISOString() : null;
 }
 
+function isInvalidIdentifier(v: unknown): boolean {
+  // JSON API sends a boolean; CSV-style payloads send "t"/"f".
+  return v === true || v === 1 || v === "t" || v === "true";
+}
+
 export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
+  // The GET /players LIST response does not include notification_types
+  // (it is an opt-in extra field), so defaulting it to 0 marked every
+  // device "never subscribed". The list payload does carry
+  // invalid_identifier: false = subscribed, true = unsubscribed.
+  // Use notification_types only when actually present (>0 = subscribed,
+  // 0/-99 = never, negatives = opted out / errors).
+  const invalid = isInvalidIdentifier(p.invalid_identifier);
+  const hasNotificationTypes = p.notification_types !== undefined && p.notification_types !== null;
   const notificationTypes = Number(p.notification_types ?? 0);
+  const subscribed = hasNotificationTypes
+    ? notificationTypes > 0 && !invalid
+    : !invalid && Boolean(p.identifier);
   return {
     id: String(p.id || ""),
     model: String(p.device_model || "Unknown device"),
@@ -127,8 +143,8 @@ export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
     appVersion: p.game_version ? String(p.game_version) : null,
     country: p.country ? String(p.country) : null,
     language: p.language ? String(p.language) : null,
-    subscribed: notificationTypes > 0 && !p.invalid_identifier,
-    invalid: Boolean(p.invalid_identifier),
+    subscribed,
+    invalid,
     sessionCount: Number(p.session_count || 0),
     lastActiveAt: unixToIso(p.last_active),
     createdAt: unixToIso(p.created_at),
