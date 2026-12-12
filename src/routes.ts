@@ -546,9 +546,35 @@ export function buildRouter(store: Store): Router {
   );
 
   // ---------------- App control ----------------
-  const defaultAppControl = {
-    updatePopup: { enabled: false, version: "", message: "", forceUpdate: false },
-    maintenance: { enabled: false, message: "" },
+  // Festive (Christmas) theme defaults ON at medium so the decoration shows
+  // as soon as the app update that reads it ships; Bera toggles it off here.
+  const FESTIVE_INTENSITIES = ["light", "medium", "full"] as const;
+  type FestiveIntensity = (typeof FESTIVE_INTENSITIES)[number];
+  const normalizeFestiveTheme = (raw: unknown): { enabled: boolean; intensity: FestiveIntensity } => {
+    const r = (raw || {}) as Record<string, unknown>;
+    return {
+      enabled: typeof r.enabled === "boolean" ? r.enabled : true,
+      intensity: FESTIVE_INTENSITIES.includes(r.intensity as FestiveIntensity)
+        ? (r.intensity as FestiveIntensity) : "medium",
+    };
+  };
+  // Merge a saved app_control over the defaults so records saved before a
+  // field existed (e.g. festiveTheme) still publish that field's default.
+  const normalizeAppControl = (saved: unknown) => {
+    const r = (saved || {}) as Record<string, Record<string, unknown>>;
+    return {
+      updatePopup: {
+        enabled: Boolean(r.updatePopup?.enabled),
+        version: String(r.updatePopup?.version || ""),
+        message: String(r.updatePopup?.message || ""),
+        forceUpdate: Boolean(r.updatePopup?.forceUpdate),
+      },
+      maintenance: {
+        enabled: Boolean(r.maintenance?.enabled),
+        message: String(r.maintenance?.message || ""),
+      },
+      festiveTheme: normalizeFestiveTheme(r.festiveTheme),
+    };
   };
 
   router.get(
@@ -557,7 +583,7 @@ export function buildRouter(store: Store): Router {
     wrap(async (_req, res) => {
       const [saved, manifest] = await Promise.all([store.getConfig("app_control"), fetchManifest()]);
       res.json({
-        config: saved || defaultAppControl,
+        config: normalizeAppControl(saved),
         liveManifest: manifest.manifest,
         manifestUrl: config.updateManifestUrl,
         note:
@@ -572,6 +598,9 @@ export function buildRouter(store: Store): Router {
     requireWriter,
     wrap(async (req, res) => {
       const incoming = (req.body || {}) as Record<string, Record<string, unknown>>;
+      // A save that omits festiveTheme (older client) keeps the saved/default
+      // value instead of silently turning the decoration off.
+      const previous = normalizeAppControl(await store.getConfig("app_control"));
       const value = {
         updatePopup: {
           enabled: Boolean(incoming.updatePopup?.enabled),
@@ -583,14 +612,20 @@ export function buildRouter(store: Store): Router {
           enabled: Boolean(incoming.maintenance?.enabled),
           message: String(incoming.maintenance?.message || ""),
         },
+        festiveTheme: incoming.festiveTheme
+          ? normalizeFestiveTheme(incoming.festiveTheme)
+          : previous.festiveTheme,
       };
       await store.setConfig("app_control", value, req.admin!.email);
       await store.audit(req.admin!.email, "app_control", JSON.stringify(value));
+      await store.audit(req.admin!.email, "festive_theme",
+        `enabled=${value.festiveTheme.enabled} intensity=${value.festiveTheme.intensity}`);
       res.json({ config: value });
     })
   );
 
-  // Public read for the app (no secrets in here): update popup + maintenance.
+  // Public read for the app (no secrets in here): update popup, maintenance
+  // and festiveTheme { enabled, intensity: "light"|"medium"|"full" }.
   router.get(
     "/app/config",
     wrap(async (_req, res) => {
@@ -601,7 +636,7 @@ export function buildRouter(store: Store): Router {
         getList("faq"), getSetting(store, "SUPPORT_EMAIL")]);
       const now = Date.now();
       res.json({
-        ...(saved || defaultAppControl),
+        ...normalizeAppControl(saved),
         featured: controls.filter((c) => c.kind === "feature" && c.active),
         pinnedDramas: controls.filter((c) => c.kind === "pin_drama" && c.active),
         hiddenTitleIds: controls.filter((c) => c.kind === "hide" && c.active).map((c) => c.titleId),

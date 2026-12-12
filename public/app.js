@@ -525,6 +525,7 @@ const RENDER = {
   async "app-control"(main) {
     const d = await api("/app-control");
     const c = d.config;
+    const festive = c.festiveTheme || { enabled: true, intensity: "medium" };
     const m = d.liveManifest || {};
     main.innerHTML = `
       <h1>App control</h1>
@@ -545,6 +546,17 @@ const RENDER = {
         <label class="switch"><input type="checkbox" id="ac-maint-enabled" ${c.maintenance.enabled ? "checked" : ""}> Show maintenance banner</label>
         <label>Message<textarea id="ac-maint-message" placeholder="We're fixing sports streams, back soon…">${esc(c.maintenance.message)}</textarea></label>
       </div>
+      <div class="panel">
+        <h2 style="margin-top:0">Festive theme</h2>
+        <p class="sub">Christmas decoration in the app. Published via /api/app/config; turn it off here any time and the app drops it on its next config check.</p>
+        <label class="switch"><input type="checkbox" id="ac-festive-enabled" ${festive.enabled ? "checked" : ""}> Show Christmas decoration</label>
+        <label>Decoration intensity
+          <select id="ac-festive-intensity">
+            ${[["light", "Light — subtle touches"], ["medium", "Medium — balanced"], ["full", "Full — all-out festive"]]
+              .map(([v, label]) => `<option value="${v}" ${festive.intensity === v ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+        </label>
+      </div>
       <div class="row" style="margin-top:16px"><button class="btn" id="ac-save">Save app control</button>
       <span class="muted">Manifest: <span class="mono">${esc(d.manifestUrl)}</span></span></div>`;
     $("#ac-save").addEventListener("click", async () => {
@@ -560,6 +572,10 @@ const RENDER = {
           maintenance: {
             enabled: $("#ac-maint-enabled").checked,
             message: $("#ac-maint-message").value,
+          },
+          festiveTheme: {
+            enabled: $("#ac-festive-enabled").checked,
+            intensity: $("#ac-festive-intensity").value,
           },
         },
       });

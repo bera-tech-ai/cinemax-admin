@@ -335,3 +335,53 @@ test("phone nav is a bottom tab bar + More sheet, never sideways scroll", () => 
   // Sign-out reachable on phone too.
   assert.match(html, /id="more-logout-btn"/);
 });
+
+test("festive theme: default on/medium in public config, toggle persists + audit-logged", async () => {
+  // Default seed: nothing saved yet in this process, so the public config
+  // must already carry the contract shape with enabled=true, medium.
+  const pub = await call("/app/config", {}, false);
+  assert.deepEqual(pub.data.festiveTheme, { enabled: true, intensity: "medium" });
+  const admin = await call("/app-control");
+  assert.deepEqual(admin.data.config.festiveTheme, { enabled: true, intensity: "medium" });
+
+  // Toggle off + full intensity via the same save as the other controls.
+  const put = await call("/app-control", { method: "PUT", body: {
+    updatePopup: { enabled: false, version: "", message: "", forceUpdate: false },
+    maintenance: { enabled: false, message: "" },
+    festiveTheme: { enabled: false, intensity: "full" },
+  } });
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.data.config.festiveTheme, { enabled: false, intensity: "full" });
+  const pub2 = await call("/app/config", {}, false);
+  assert.deepEqual(pub2.data.festiveTheme, { enabled: false, intensity: "full" });
+
+  // Invalid intensity is normalised, never published as-is.
+  const bad = await call("/app-control", { method: "PUT", body: {
+    updatePopup: { enabled: false, version: "", message: "", forceUpdate: false },
+    maintenance: { enabled: false, message: "" },
+    festiveTheme: { enabled: true, intensity: "extreme" },
+  } });
+  assert.deepEqual(bad.data.config.festiveTheme, { enabled: true, intensity: "medium" });
+
+  // A save omitting festiveTheme (older client) keeps the saved value.
+  await call("/app-control", { method: "PUT", body: {
+    updatePopup: { enabled: false, version: "", message: "", forceUpdate: false },
+    maintenance: { enabled: false, message: "" },
+    festiveTheme: { enabled: true, intensity: "light" },
+  } });
+  const omit = await call("/app-control", { method: "PUT", body: {
+    updatePopup: { enabled: true, version: "1.3.22", message: "hi", forceUpdate: false },
+    maintenance: { enabled: false, message: "" },
+  } });
+  assert.deepEqual(omit.data.config.festiveTheme, { enabled: true, intensity: "light" });
+
+  // Restore the shipped default and prove the audit log recorded changes.
+  await call("/app-control", { method: "PUT", body: {
+    updatePopup: { enabled: false, version: "", message: "", forceUpdate: false },
+    maintenance: { enabled: false, message: "" },
+    festiveTheme: { enabled: true, intensity: "medium" },
+  } });
+  const sys = await call("/system");
+  assert.ok(sys.data.audit.some((a) => a.action === "festive_theme" &&
+    /enabled=false intensity=full/.test(a.detail)), "festive_theme audit entry");
+});
