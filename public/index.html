@@ -33,6 +33,14 @@
     <button id="logout-btn" class="btn-ghost logout">Sign out</button>
   </aside>
   <main id="main" class="main"></main>
+  <nav id="tabbar" class="tabbar" aria-label="Main"></nav>
+  <div id="more-backdrop" class="more-backdrop" hidden></div>
+  <div id="more-sheet" class="more-sheet" hidden role="dialog" aria-modal="true" aria-label="All sections">
+    <div class="more-grab"></div>
+    <div class="more-head"><strong>All sections</strong><button id="more-close" class="btn-ghost btn-small">Close</button></div>
+    <nav id="more-nav" class="more-nav"></nav>
+    <button id="more-logout-btn" class="btn-ghost more-logout">Sign out</button>
+  </div>
 </div>
 
 <div id="toast" class="toast" hidden></div>

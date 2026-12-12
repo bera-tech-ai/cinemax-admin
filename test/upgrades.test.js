@@ -312,3 +312,26 @@ test("push payload targets explicit subscription IDs, segments only as fallback"
   assert.equal(one.url, "cinemax://x");
   assert.ok(!("included_segments" in one) && !("include_subscription_ids" in one));
 });
+
+test("phone nav is a bottom tab bar + More sheet, never sideways scroll", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const pub = (f) => fs.readFileSync(path.join(__dirname, "..", "public", f), "utf8");
+  const css = pub("styles.css");
+  const js = pub("app.js");
+  const html = pub("index.html");
+  // The old horizontally scrolling pill row is gone.
+  assert.ok(!/\.nav\{[^}]*overflow-x/.test(css), "nav must not scroll sideways");
+  assert.ok(!/\.nav\{[^}]*flex-direction:row/.test(css), "nav must not be a pill row");
+  // Bottom tab bar + More sheet exist and are wired.
+  assert.match(html, /id="tabbar"/);
+  assert.match(html, /id="more-sheet"[^>]*\bhidden\b/);
+  assert.match(css, /\.tabbar\{[^}]*position:fixed[^}]*bottom:0/);
+  assert.match(js, /TAB_SECTIONS = \["overview", "devices", "notifications", "users"\]/);
+  assert.match(js, /data-more/);
+  // Every section stays reachable from the sheet (grouped list built from
+  // the same SECTION_GROUPS as the desktop sidebar).
+  assert.match(js, /moreNav\.innerHTML = SECTION_GROUPS\.map/);
+  // Sign-out reachable on phone too.
+  assert.match(html, /id="more-logout-btn"/);
+});

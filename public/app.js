@@ -31,6 +31,9 @@ const SECTION_GROUPS = [
   ]],
 ];
 const SECTIONS = SECTION_GROUPS.flatMap(([, items]) => items);
+// Phone bottom tab bar: the four sections Bera opens most, plus "More"
+// which opens a sheet listing every section grouped. No sideways scroll.
+const TAB_SECTIONS = ["overview", "devices", "notifications", "users"];
 
 let me = null;
 let otpChallenge = null;
@@ -127,15 +130,65 @@ async function showApp() {
   nav.querySelectorAll("button").forEach((btn) =>
     btn.addEventListener("click", () => go(btn.dataset.section))
   );
+  buildTabbar();
   go(location.hash.replace("#", "") || "overview");
 }
+
+function buildTabbar() {
+  const labelOf = (id) => (SECTIONS.find(([s]) => s === id) || [id, id])[1];
+  const tabbar = $("#tabbar");
+  tabbar.innerHTML =
+    TAB_SECTIONS.map(
+      (id) => `<button data-section="${id}"><span class="tab-dot"></span>${esc(labelOf(id))}</button>`
+    ).join("") +
+    `<button data-more="1"><span class="tab-dot"></span>More</button>`;
+  tabbar.querySelectorAll("button[data-section]").forEach((btn) =>
+    btn.addEventListener("click", () => go(btn.dataset.section))
+  );
+  tabbar.querySelector("button[data-more]").addEventListener("click", openMore);
+
+  const moreNav = $("#more-nav");
+  moreNav.innerHTML = SECTION_GROUPS.map(
+    ([group, items]) =>
+      `<div class="group">${group}</div>` +
+      items.map(([id, label]) => `<button data-section="${id}">${label}</button>`).join("")
+  ).join("");
+  moreNav.querySelectorAll("button").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      closeMore();
+      go(btn.dataset.section);
+    })
+  );
+}
+
+function openMore() {
+  $("#more-backdrop").hidden = false;
+  $("#more-sheet").hidden = false;
+  document.body.classList.add("sheet-open");
+}
+function closeMore() {
+  $("#more-backdrop").hidden = true;
+  $("#more-sheet").hidden = true;
+  document.body.classList.remove("sheet-open");
+}
+$("#more-close").addEventListener("click", closeMore);
+$("#more-backdrop").addEventListener("click", closeMore);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMore();
+});
 
 function go(section) {
   if (!SECTIONS.some(([id]) => id === section)) section = "overview";
   location.hash = section;
-  document.querySelectorAll("#nav button").forEach((b) =>
+  document.querySelectorAll("#nav button, #more-nav button").forEach((b) =>
     b.classList.toggle("active", b.dataset.section === section)
   );
+  document.querySelectorAll("#tabbar button[data-section]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.section === section)
+  );
+  // "More" lights up when the current section lives in the sheet.
+  const moreBtn = document.querySelector("#tabbar button[data-more]");
+  if (moreBtn) moreBtn.classList.toggle("active", !TAB_SECTIONS.includes(section));
   const main = $("#main");
   main.innerHTML = `<p class="sub">Loading…</p>`;
   RENDER[section](main).catch((err) => {
@@ -176,11 +229,14 @@ $("#login-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("#logout-btn").addEventListener("click", async () => {
+async function logout() {
+  closeMore();
   await api("/auth/logout", { method: "POST" }).catch(() => {});
   location.hash = "";
   showLogin();
-});
+}
+$("#logout-btn").addEventListener("click", logout);
+$("#more-logout-btn").addEventListener("click", logout);
 
 // ---------------- Sections ----------------
 const RENDER = {
