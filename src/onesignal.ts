@@ -22,33 +22,61 @@ export interface PushOpts {
   deepLink: string | null;
 }
 
-// Audience targeting, per OneSignal's current API. The old default
-// segment name "Subscribed Users" no longer exists on this app (its
-// segments are Total/Active/Engaged/Inactive Users), so targeting it
-// resolved to zero players: "All included players are not subscribed"
-// even with 5 subscribed phones. "Total Subscriptions" is the current
-// built-in segment for every subscribed push user; target_channel
-// pins the send to push so it can't resolve against other channels.
-export function buildPushPayload(appId: string, opts: PushOpts): Record<string, unknown> {
+// Audience targeting. Segment names proved unreliable on this app:
+// "Subscribed Users" resolved to zero players ("All included players
+// are not subscribed") despite 5 subscribed phones, and the app's
+// dashboard segments are Total/Active/Engaged/Inactive Users — there
+// is no segment name we can trust blind. So "all"/"premium" sends
+// target the explicit subscription IDs of the subscribed players the
+// dashboard already lists (include_subscription_ids, OneSignal's
+// documented exact-device targeting). The segment payload remains
+// only as a fallback if the players list can't be fetched.
+export function buildPushPayload(
+  appId: string,
+  opts: PushOpts,
+  subscriptionIds?: string[]
+): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     app_id: appId,
     headings: { en: opts.title },
     contents: { en: opts.body },
-    target_channel: "push",
   };
   if (opts.deepLink) payload.url = opts.deepLink;
 
   if (opts.audience === "user" && opts.targetUserId) {
     // App must call OneSignal.login(userId) for this to reach one person.
     payload.include_aliases = { external_id: [opts.targetUserId] };
+    payload.target_channel = "push";
+  } else if (subscriptionIds && subscriptionIds.length) {
+    payload.include_subscription_ids = subscriptionIds.slice(0, 2000);
   } else if (opts.audience === "premium") {
-    // App must tag premium users with plan=premium in OneSignal.
     payload.included_segments = ["Total Subscriptions"];
+    payload.target_channel = "push";
     payload.filters = [{ field: "tag", key: "plan", relation: "=", value: "premium" }];
   } else {
     payload.included_segments = ["Total Subscriptions"];
+    payload.target_channel = "push";
   }
   return payload;
+}
+
+// Subscribed player IDs for exact targeting. Returns null when the
+// players list can't be fetched (caller falls back to segments), and
+// [] when it was fetched but nobody subscribed matches the audience.
+export async function subscribedPlayerIds(
+  creds: OneSignalCreds,
+  audience: string
+): Promise<string[] | null> {
+  try {
+    const players = await fetchAllPlayers(creds);
+    if (!players) return null;
+    return players
+      .filter((d) => d.subscribed && d.id)
+      .filter((d) => audience !== "premium" || d.tags?.plan === "premium")
+      .map((d) => d.id);
+  } catch {
+    return null;
+  }
 }
 
 export async function sendPush(creds: OneSignalCreds, opts: PushOpts): Promise<SendResult> {
@@ -56,7 +84,21 @@ export async function sendPush(creds: OneSignalCreds, opts: PushOpts): Promise<S
     return { ok: false, onesignalId: null, notConfigured: true, error: NOT_CONFIGURED };
   }
 
-  const payload = buildPushPayload(creds.appId, opts);
+  let subscriptionIds: string[] | undefined;
+  if (!(opts.audience === "user" && opts.targetUserId)) {
+    const ids = await subscribedPlayerIds(creds, opts.audience);
+    if (ids !== null && ids.length === 0) {
+      return {
+        ok: false,
+        onesignalId: null,
+        error: opts.audience === "premium"
+          ? "No subscribed premium phones in OneSignal yet — nothing to send to."
+          : "No subscribed phones in OneSignal yet — nothing to send to.",
+      };
+    }
+    if (ids && ids.length) subscriptionIds = ids;
+  }
+  const payload = buildPushPayload(creds.appId, opts, subscriptionIds);
 
   try {
     const res = await fetch("https://onesignal.com/api/v1/notifications", {
@@ -352,6 +394,27 @@ function publicDevice(d: DeviceRecord): DeviceRecord {
   return { ...d, adId: null, pushToken: null };
 }
 
+// Raw player records from OneSignal, or null when the list can't be
+// fetched. Shared by the Devices view and exact push targeting.
+export async function fetchAllPlayers(creds: OneSignalCreds): Promise<DeviceRecord[] | null> {
+  if (!creds.restApiKey) return null;
+  const devices: DeviceRecord[] = [];
+  let offset = 0;
+  for (let page = 0; page < 10; page++) {
+    const res = await fetch(
+      `https://onesignal.com/api/v1/players?app_id=${encodeURIComponent(creds.appId)}&limit=300&offset=${offset}`,
+      { headers: { Authorization: `Basic ${creds.restApiKey}` } }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    const players = Array.isArray(data.players) ? (data.players as Record<string, unknown>[]) : [];
+    devices.push(...players.map(mapPlayer));
+    offset += players.length;
+    if (players.length < 300) break;
+  }
+  return devices;
+}
+
 export async function listDevices(creds: OneSignalCreds): Promise<DevicesResult> {
   const empty: DevicesResult = {
     configured: false, error: null, records: 0, duplicatesMerged: 0,
@@ -360,21 +423,9 @@ export async function listDevices(creds: OneSignalCreds): Promise<DevicesResult>
   };
   if (!creds.restApiKey) return { ...empty, error: NOT_CONFIGURED };
   try {
-    const devices: DeviceRecord[] = [];
-    let offset = 0;
-    for (let page = 0; page < 10; page++) {
-      const res = await fetch(
-        `https://onesignal.com/api/v1/players?app_id=${encodeURIComponent(creds.appId)}&limit=300&offset=${offset}`,
-        { headers: { Authorization: `Basic ${creds.restApiKey}` } }
-      );
-      if (!res.ok) {
-        return { ...empty, configured: true, error: `OneSignal refused the device list (HTTP ${res.status}). Check the REST API key in Settings.` };
-      }
-      const data = (await res.json()) as Record<string, unknown>;
-      const players = Array.isArray(data.players) ? (data.players as Record<string, unknown>[]) : [];
-      devices.push(...players.map(mapPlayer));
-      offset += players.length;
-      if (players.length < 300) break;
+    const devices = await fetchAllPlayers(creds);
+    if (!devices) {
+      return { ...empty, configured: true, error: "OneSignal refused the device list. Check the REST API key in Settings." };
     }
     const phones = dedupeDevices(devices);
     const subscribed = phones.filter((d) => d.subscribed).length;

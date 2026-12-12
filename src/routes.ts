@@ -123,6 +123,16 @@ export function buildRouter(store: Store): Router {
       signal: AbortSignal.timeout(8000) }).catch(() => undefined);
   };
 
+  // Public build marker: which commit is actually live. Lets us prove
+  // a deploy landed before asking Bera to retry anything.
+  router.get("/version", (_req, res) => {
+    res.json({
+      commit: process.env.VERCEL_GIT_COMMIT_SHA || null,
+      ref: process.env.VERCEL_GIT_COMMIT_REF || null,
+      env: process.env.VERCEL_ENV || null,
+    });
+  });
+
   // ---------------- Auth ----------------
   router.get("/auth/status", wrap(async (_req, res) => {
     const [creds, payhero] = await Promise.all([onesignalCreds(), payheroCreds()]);

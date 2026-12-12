@@ -279,30 +279,36 @@ test("SPA uses in-page two-tap confirm, never the native dialog", () => {
   assert.match(js, /armConfirm\(b, "Tap again to send/);
 });
 
-test("push payload targets Total Subscriptions on the push channel", () => {
-  // Regression: "Subscribed Users" no longer exists as a segment on this
-  // app, so the send resolved to zero players ("All included players
-  // are not subscribed") despite 5 subscribed phones.
+test("push payload targets explicit subscription IDs, segments only as fallback", () => {
+  // Regression: segment names resolved to zero players on this app
+  // ("All included players are not subscribed") despite 5 subscribed
+  // phones — first "Subscribed Users", then "Total Subscriptions"
+  // could not be trusted either (app segments are Total/Active/
+  // Engaged/Inactive Users). Exact subscription IDs are the route.
   const { buildPushPayload } = require("../dist/onesignal");
   const base = { title: "T", body: "B", targetUserId: null, deepLink: null };
-  const all = buildPushPayload("app-1", { ...base, audience: "all" });
-  assert.deepEqual(all.included_segments, ["Total Subscriptions"]);
-  assert.equal(all.target_channel, "push");
+
+  const all = buildPushPayload("app-1", { ...base, audience: "all" }, ["p1", "p2", "p3"]);
+  assert.deepEqual(all.include_subscription_ids, ["p1", "p2", "p3"]);
   assert.equal(all.app_id, "app-1");
   assert.deepEqual(all.headings, { en: "T" });
   assert.deepEqual(all.contents, { en: "B" });
-  assert.ok(!("filters" in all) && !("include_aliases" in all));
+  assert.ok(!("included_segments" in all) && !("filters" in all) &&
+            !("include_aliases" in all) && !("target_channel" in all));
 
-  const premium = buildPushPayload("app-1", { ...base, audience: "premium" });
-  assert.deepEqual(premium.included_segments, ["Total Subscriptions"]);
-  assert.equal(premium.target_channel, "push");
-  assert.deepEqual(premium.filters,
-    [{ field: "tag", key: "plan", relation: "=", value: "premium" }]);
+  const premium = buildPushPayload("app-1", { ...base, audience: "premium" }, ["p9"]);
+  assert.deepEqual(premium.include_subscription_ids, ["p9"]);
+  assert.ok(!("included_segments" in premium) && !("filters" in premium));
+
+  // Fallback when the players list can't be fetched.
+  const fallback = buildPushPayload("app-1", { ...base, audience: "all" });
+  assert.deepEqual(fallback.included_segments, ["Total Subscriptions"]);
+  assert.equal(fallback.target_channel, "push");
 
   const one = buildPushPayload("app-1",
     { ...base, audience: "user", targetUserId: "u-9", deepLink: "cinemax://x" });
   assert.deepEqual(one.include_aliases, { external_id: ["u-9"] });
   assert.equal(one.target_channel, "push");
   assert.equal(one.url, "cinemax://x");
-  assert.ok(!("included_segments" in one));
+  assert.ok(!("included_segments" in one) && !("include_subscription_ids" in one));
 });
