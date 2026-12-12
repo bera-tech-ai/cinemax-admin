@@ -242,6 +242,29 @@ export function buildRouter(store: Store): Router {
     })
   );
 
+
+  // Push counts as unique phones (duplicate OneSignal records for one
+  // phone merged), falling back to OneSignal's raw app counters only if
+  // the device list cannot be read.
+  async function pushCounts(creds: { appId: string; restApiKey: string }) {
+    if (!creds.restApiKey) return { configured: false as const };
+    const devices = await listDevices(creds);
+    if (devices.configured && !devices.error) {
+      return {
+        configured: true as const,
+        players: devices.records,
+        messageablePlayers: devices.subscribed,
+        uniquePhones: devices.total,
+        records: devices.records,
+        duplicatesMerged: devices.duplicatesMerged,
+      };
+    }
+    const raw = await subscriberStats(creds);
+    return raw.configured
+      ? { ...raw, uniquePhones: raw.players, records: raw.players, duplicatesMerged: 0 }
+      : raw;
+  }
+
   // ---------------- Overview ----------------
   router.get(
     "/overview",
@@ -250,7 +273,7 @@ export function buildRouter(store: Store): Router {
       const creds = await onesignalCreds();
       const [stats, subscribers, manifest] = await Promise.all([
         store.overview(),
-        subscriberStats(creds),
+        pushCounts(creds),
         fetchManifest(),
       ]);
       res.json({
@@ -386,7 +409,7 @@ export function buildRouter(store: Store): Router {
     requireAdmin,
     wrap(async (_req, res) => {
       const creds = await onesignalCreds();
-      const [history, subscribers] = await Promise.all([store.listNotifications(), subscriberStats(creds)]);
+      const [history, subscribers] = await Promise.all([store.listNotifications(), pushCounts(creds)]);
       res.json({ history, subscribers, onesignalConfigured: Boolean(creds.restApiKey), onesignalAppId: creds.appId });
     })
   );

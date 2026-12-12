@@ -182,3 +182,53 @@ test("live and fraud sections respond with real empty states", async () => {
   assert.equal(fraud.status, 200);
   assert.ok(Array.isArray(fraud.data.bannedUsers));
 });
+
+const { dedupeDevices, friendlyModelName } = require("../dist/onesignal");
+
+test("friendlyModelName turns model codes into phone names", () => {
+  assert.equal(friendlyModelName("SM-A065F"), "Samsung Galaxy A06");
+  assert.equal(friendlyModelName("SM-A055F"), "Samsung Galaxy A05");
+  assert.equal(friendlyModelName("SM-G973U"), "Samsung Galaxy S10");
+  assert.equal(friendlyModelName("SM-A325N"), "Samsung Galaxy A32");
+  assert.equal(friendlyModelName("SM-A155F"), "Samsung Galaxy A15");
+  assert.equal(friendlyModelName("SM-S918B"), "Samsung Galaxy S23 Ultra");
+  assert.equal(friendlyModelName("TECNO Spark 20"), "TECNO Spark 20");
+  assert.equal(friendlyModelName("XX-UNKNOWN1"), "XX-UNKNOWN1");
+});
+
+test("dedupeDevices merges one phone's records, keeps different people apart", () => {
+  const base = { device_type: 1, device_os: "14", game_version: "1.3.21",
+    language: "en", country: "KE", tags: {}, external_user_id: null };
+  const t = (iso) => Math.floor(new Date(iso).getTime() / 1000);
+  const players = [
+    // Bera's phone, old install then reinstall (same ad_id, sequential).
+    { ...base, id: "old", device_model: "SM-A065F", identifier: "tok-old",
+      invalid_identifier: true, ad_id: "ad-bera", session_count: 4,
+      created_at: t("2026-12-08T10:00:00Z"), last_active: t("2026-12-09T10:00:00Z") },
+    { ...base, id: "new", device_model: "SM-A065F", identifier: "tok-new",
+      invalid_identifier: false, ad_id: "ad-bera", session_count: 6,
+      created_at: t("2026-12-10T10:00:00Z"), last_active: t("2026-12-12T10:00:00Z") },
+    // A different person with the same model, active at the same time.
+    { ...base, id: "other", device_model: "SM-A065F", identifier: "tok-other",
+      invalid_identifier: false, ad_id: "ad-other", session_count: 2,
+      created_at: t("2026-12-09T12:00:00Z"), last_active: t("2026-12-12T09:00:00Z") },
+    // Reinstall with no ad_id: same fingerprint, old record quiet before
+    // the new one was created -> probable same phone.
+    { ...base, id: "r-old", device_model: "SM-A325N", identifier: null,
+      invalid_identifier: true, session_count: 1,
+      created_at: t("2026-12-08T08:00:00Z"), last_active: t("2026-12-08T09:00:00Z") },
+    { ...base, id: "r-new", device_model: "SM-A325N", identifier: "tok-r",
+      invalid_identifier: false, session_count: 3,
+      created_at: t("2026-12-11T08:00:00Z"), last_active: t("2026-12-12T08:00:00Z") },
+  ];
+  const phones = dedupeDevices(players.map(mapPlayer));
+  assert.equal(phones.length, 3);
+  const bera = phones.find((d) => d.id === "new");
+  assert.equal(bera.recordCount, 2);
+  assert.equal(bera.sessionCount, 10);
+  assert.equal(bera.subscribed, true);
+  assert.equal(bera.modelName, "Samsung Galaxy A06");
+  assert.equal(phones.find((d) => d.id === "other").recordCount, 1);
+  assert.equal(phones.find((d) => d.id === "r-new").recordCount, 2);
+  assert.equal(phones.filter((d) => d.subscribed).length, 3);
+});

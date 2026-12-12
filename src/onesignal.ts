@@ -91,7 +91,11 @@ export async function subscriberStats(creds: OneSignalCreds): Promise<
 
 export interface DeviceRecord {
   id: string;
-  model: string;
+  model: string; // raw model code as OneSignal reports it, e.g. SM-A065F
+  modelName: string; // friendly name, e.g. Samsung Galaxy A06
+  recordCount: number; // OneSignal records merged into this one phone
+  adId: string | null; // internal dedupe key, stripped before API response
+  pushToken: string | null; // internal dedupe key, stripped before API response
   platform: string;
   osVersion: string | null;
   appVersion: string | null;
@@ -122,6 +126,72 @@ function isInvalidIdentifier(v: unknown): boolean {
   return v === true || v === 1 || v === "t" || v === "true";
 }
 
+
+// ---------------- Friendly phone names ----------------
+// OneSignal reports raw model codes (SM-A065F). Bera wants the name on the
+// box. Explicit map for flagships/odd codes + Samsung family patterns
+// (SM-A065x -> Galaxy A06, SM-A325x -> Galaxy A32); unknown codes pass
+// through unchanged so nothing is ever mislabelled.
+const MODEL_NAMES: Record<string, string> = {
+  // Samsung Galaxy S / Note / Z
+  "SM-G973": "Samsung Galaxy S10", "SM-G975": "Samsung Galaxy S10+",
+  "SM-G970": "Samsung Galaxy S10e", "SM-G977": "Samsung Galaxy S10 5G",
+  "SM-G980": "Samsung Galaxy S20", "SM-G981": "Samsung Galaxy S20 5G",
+  "SM-G985": "Samsung Galaxy S20+", "SM-G986": "Samsung Galaxy S20+ 5G",
+  "SM-G988": "Samsung Galaxy S20 Ultra",
+  "SM-G991": "Samsung Galaxy S21", "SM-G996": "Samsung Galaxy S21+",
+  "SM-G998": "Samsung Galaxy S21 Ultra", "SM-G990": "Samsung Galaxy S21 FE",
+  "SM-S901": "Samsung Galaxy S22", "SM-S906": "Samsung Galaxy S22+",
+  "SM-S908": "Samsung Galaxy S22 Ultra",
+  "SM-S911": "Samsung Galaxy S23", "SM-S916": "Samsung Galaxy S23+",
+  "SM-S918": "Samsung Galaxy S23 Ultra", "SM-S711": "Samsung Galaxy S23 FE",
+  "SM-S921": "Samsung Galaxy S24", "SM-S926": "Samsung Galaxy S24+",
+  "SM-S928": "Samsung Galaxy S24 Ultra", "SM-S721": "Samsung Galaxy S24 FE",
+  "SM-S931": "Samsung Galaxy S25", "SM-S936": "Samsung Galaxy S25+",
+  "SM-S938": "Samsung Galaxy S25 Ultra",
+  "SM-N975": "Samsung Galaxy Note 10+", "SM-N976": "Samsung Galaxy Note 10+ 5G",
+  "SM-N980": "Samsung Galaxy Note 20", "SM-N986": "Samsung Galaxy Note 20 Ultra",
+  "SM-F711": "Samsung Galaxy Z Flip 3", "SM-F721": "Samsung Galaxy Z Flip 4",
+  "SM-F731": "Samsung Galaxy Z Flip 5", "SM-F741": "Samsung Galaxy Z Flip 6",
+  "SM-F926": "Samsung Galaxy Z Fold 3", "SM-F936": "Samsung Galaxy Z Fold 4",
+  "SM-F946": "Samsung Galaxy Z Fold 5", "SM-F956": "Samsung Galaxy Z Fold 6",
+  // Samsung tablets
+  "SM-X710": "Samsung Galaxy Tab S9", "SM-X810": "Samsung Galaxy Tab S9+",
+  "SM-X910": "Samsung Galaxy Tab S9 Ultra", "SM-X210": "Samsung Galaxy Tab A9+",
+  "SM-X110": "Samsung Galaxy Tab A9",
+  // Google Pixel (codename-style codes OneSignal sometimes reports)
+  "Pixel 6": "Google Pixel 6", "Pixel 6a": "Google Pixel 6a",
+  "Pixel 7": "Google Pixel 7", "Pixel 7a": "Google Pixel 7a",
+  "Pixel 8": "Google Pixel 8", "Pixel 8a": "Google Pixel 8a",
+  "Pixel 8 Pro": "Google Pixel 8 Pro", "Pixel 9": "Google Pixel 9",
+  "Pixel 9 Pro": "Google Pixel 9 Pro",
+  // Apple identifiers
+  "iPhone14,5": "Apple iPhone 13", "iPhone14,2": "Apple iPhone 13 Pro",
+  "iPhone14,3": "Apple iPhone 13 Pro Max", "iPhone15,2": "Apple iPhone 14 Pro",
+  "iPhone15,3": "Apple iPhone 14 Pro Max", "iPhone15,4": "Apple iPhone 15",
+  "iPhone15,5": "Apple iPhone 15 Plus", "iPhone16,1": "Apple iPhone 15 Pro",
+  "iPhone16,2": "Apple iPhone 15 Pro Max", "iPhone17,3": "Apple iPhone 16",
+  "iPhone17,1": "Apple iPhone 16 Pro", "iPhone17,2": "Apple iPhone 16 Pro Max",
+};
+
+export function friendlyModelName(model: string): string {
+  const raw = String(model || "").trim();
+  if (!raw || raw === "Unknown device") return "Unknown device";
+  // Explicit map, matching on the code prefix so regional suffixes
+  // (SM-A065F / SM-G973U / SM-A325N) all resolve.
+  for (const [code, name] of Object.entries(MODEL_NAMES)) {
+    if (raw === code || raw.startsWith(code)) return name;
+  }
+  // Samsung Galaxy A / M families: SM-A065F -> A06, SM-A325N -> A32,
+  // SM-A155F -> A15, SM-M146B -> M14. The two digits after the series
+  // letter are the model number; the third digit is a variant.
+  const samsung = raw.match(/^SM-([AM])(\d{2})\d/i);
+  if (samsung) return `Samsung Galaxy ${samsung[1].toUpperCase()}${samsung[2]}`;
+  // Samsung already-friendly or other brands (Tecno/Infinix/Xiaomi often
+  // report marketing names like "TECNO Spark 20") pass through as-is.
+  return raw;
+}
+
 export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
   // The GET /players LIST response does not include notification_types
   // (it is an opt-in extra field), so defaulting it to 0 marked every
@@ -135,9 +205,14 @@ export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
   const subscribed = hasNotificationTypes
     ? notificationTypes > 0 && !invalid
     : !invalid && Boolean(p.identifier);
+  const model = String(p.device_model || "Unknown device");
   return {
     id: String(p.id || ""),
-    model: String(p.device_model || "Unknown device"),
+    model,
+    modelName: friendlyModelName(model),
+    recordCount: 1,
+    adId: p.ad_id ? String(p.ad_id) : null,
+    pushToken: p.identifier ? String(p.identifier) : null,
     platform: DEVICE_TYPES[Number(p.device_type)] || `Type ${p.device_type}`,
     osVersion: p.device_os ? String(p.device_os) : null,
     appVersion: p.game_version ? String(p.game_version) : null,
@@ -156,7 +231,9 @@ export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
 export interface DevicesResult {
   configured: boolean;
   error: string | null;
-  total: number;
+  records: number; // raw OneSignal player records
+  duplicatesMerged: number; // records folded into another row
+  total: number; // unique phones after dedupe
   subscribed: number;
   neverSubscribed: number;
   devices: DeviceRecord[];
@@ -177,9 +254,93 @@ function tally<T extends string>(devices: DeviceRecord[], pick: (d: DeviceRecord
     .sort((a, b) => b.devices - a.devices);
 }
 
+
+// ---------------- Dedupe: one row per phone ----------------
+// OneSignal can hold several player records for one physical phone
+// (reinstall, permission change, token rotation). Counting records would
+// count the same person twice, so records are grouped into phones:
+//  - Definite: same advertising ID, same external user ID, or same push
+//    token — that is the same install/phone beyond doubt.
+//  - Probable reinstall: same model + platform + OS + language + country,
+//    the older record unsubscribed/invalid and quiet before the newer
+//    record was created (old install died, new one replaced it) — and
+//    only when that pairing is unambiguous. Two different people with
+//    the same phone model are never merged on a guess.
+// The most recent record wins the row; sessions add up.
+export function dedupeDevices(records: DeviceRecord[]): DeviceRecord[] {
+  const parent = records.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (a: number, b: number) => { parent[find(a)] = find(b); };
+
+  const byKey = new Map<string, number>();
+  records.forEach((d, i) => {
+    for (const key of [d.adId && `ad:${d.adId}`, d.externalId && `ext:${d.externalId}`,
+                       d.pushToken && `tok:${d.pushToken}`]) {
+      if (!key) continue;
+      const seen = byKey.get(key);
+      if (seen === undefined) byKey.set(key, i); else union(seen, i);
+    }
+  });
+
+  const fingerprint = (d: DeviceRecord) =>
+    [d.model, d.platform, d.osVersion || "", d.language || "", d.country || ""].join("|");
+  // Probable reinstall edges, applied only when unambiguous: if an old
+  // record could belong to two different newer phones with the same model,
+  // merging would risk counting two people as one — so it stays separate.
+  // Records already identified by a strong ID are spoken for — a probable
+  // edge must never pull a different person into that phone.
+  const strongGroupSize = new Map<number, number>();
+  records.forEach((_, i) => strongGroupSize.set(find(i), (strongGroupSize.get(find(i)) || 0) + 1));
+  const probable: [number, number][] = [];
+  for (let i = 0; i < records.length; i++) {
+    for (let j = i + 1; j < records.length; j++) {
+      const a = records[i], b = records[j];
+      if (find(i) === find(j)) continue;
+      if ((strongGroupSize.get(find(i)) || 1) > 1 || (strongGroupSize.get(find(j)) || 1) > 1) continue;
+      if (!a.model || a.model === "Unknown device" || fingerprint(a) !== fingerprint(b)) continue;
+      if (!a.osVersion && !a.language && !a.country) continue;
+      const [older, newer] = (a.lastActiveAt || "") <= (b.lastActiveAt || "") ? [a, b] : [b, a];
+      const sequential = Boolean(older.lastActiveAt && newer.createdAt &&
+        older.lastActiveAt < newer.createdAt);
+      if (sequential && (older.invalid || !older.subscribed)) probable.push([i, j]);
+    }
+  }
+  const partnerCount = new Map<number, number>();
+  for (const [i, j] of probable) {
+    partnerCount.set(find(i), (partnerCount.get(find(i)) || 0) + 1);
+    partnerCount.set(find(j), (partnerCount.get(find(j)) || 0) + 1);
+  }
+  for (const [i, j] of probable) {
+    if (partnerCount.get(find(i)) === 1 && partnerCount.get(find(j)) === 1) union(i, j);
+  }
+
+  const groups = new Map<number, DeviceRecord[]>();
+  records.forEach((d, i) => {
+    const root = find(i);
+    groups.set(root, [...(groups.get(root) || []), d]);
+  });
+  const phones = [...groups.values()].map((group) => {
+    const sorted = [...group].sort((x, y) =>
+      (y.lastActiveAt || "").localeCompare(x.lastActiveAt || ""));
+    const winner = { ...sorted[0] };
+    winner.recordCount = group.length;
+    winner.sessionCount = group.reduce((sum, d) => sum + d.sessionCount, 0);
+    winner.createdAt = group.map((d) => d.createdAt).filter(Boolean).sort()[0] || winner.createdAt;
+    return winner;
+  });
+  phones.sort((a, b) => (b.lastActiveAt || "").localeCompare(a.lastActiveAt || ""));
+  return phones;
+}
+
+function publicDevice(d: DeviceRecord): DeviceRecord {
+  // Never send advertising IDs or push tokens to the browser.
+  return { ...d, adId: null, pushToken: null };
+}
+
 export async function listDevices(creds: OneSignalCreds): Promise<DevicesResult> {
   const empty: DevicesResult = {
-    configured: false, error: null, total: 0, subscribed: 0, neverSubscribed: 0,
+    configured: false, error: null, records: 0, duplicatesMerged: 0,
+    total: 0, subscribed: 0, neverSubscribed: 0,
     devices: [], byCountry: [], byModel: [], byPlatform: [], byAppVersion: [],
   };
   if (!creds.restApiKey) return { ...empty, error: NOT_CONFIGURED };
@@ -200,15 +361,19 @@ export async function listDevices(creds: OneSignalCreds): Promise<DevicesResult>
       offset += players.length;
       if (players.length < 300) break;
     }
-    devices.sort((a, b) => (b.lastActiveAt || "").localeCompare(a.lastActiveAt || ""));
-    const subscribed = devices.filter((d) => d.subscribed).length;
+    const phones = dedupeDevices(devices);
+    const subscribed = phones.filter((d) => d.subscribed).length;
     return {
-      configured: true, error: null, total: devices.length, subscribed,
-      neverSubscribed: devices.length - subscribed, devices,
-      byCountry: tally(devices, (d) => d.country, "country"),
-      byModel: tally(devices, (d) => d.model, "model"),
-      byPlatform: tally(devices, (d) => d.platform, "platform"),
-      byAppVersion: tally(devices, (d) => d.appVersion, "version"),
+      configured: true, error: null,
+      records: devices.length,
+      duplicatesMerged: devices.length - phones.length,
+      total: phones.length, subscribed,
+      neverSubscribed: phones.length - subscribed,
+      devices: phones.map(publicDevice),
+      byCountry: tally(phones, (d) => d.country, "country"),
+      byModel: tally(phones, (d) => d.modelName, "model"),
+      byPlatform: tally(phones, (d) => d.platform, "platform"),
+      byAppVersion: tally(phones, (d) => d.appVersion, "version"),
     };
   } catch (err) {
     return { ...empty, configured: true, error: `Could not reach OneSignal: ${(err as Error).message}` };

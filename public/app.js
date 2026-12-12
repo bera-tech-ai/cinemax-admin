@@ -2,28 +2,35 @@
 // Cinemax Admin SPA. Every number comes from the API; sections with no data
 // yet show honest empty states instead of invented stats.
 
-const SECTIONS = [
-  ["overview", "Overview"],
-  ["devices", "Devices"],
-  ["live", "Live now"],
-  ["users", "Users"],
-  ["money", "Money"],
-  ["notifications", "Notifications"],
-  ["content", "Content"],
-  ["app-control", "App control"],
-  ["health", "Health"],
-  ["analytics", "Analytics"],
-  ["growth", "Growth"],
-  ["moderation", "Moderation"],
-  ["automation", "Automation"],
-  ["experiments", "Experiments"],
-  ["support", "Support"],
-  ["fraud", "Fraud"],
-  ["api-customers", "API customers"],
-  ["developer", "Developer"],
-  ["system", "System"],
-  ["settings", "Settings"],
+const SECTION_GROUPS = [
+  ["Main", [
+    ["overview", "Overview"],
+    ["devices", "Devices"],
+    ["live", "Live now"],
+    ["users", "Users"],
+    ["money", "Money"],
+    ["notifications", "Notifications"],
+  ]],
+  ["Content & growth", [
+    ["content", "Content"],
+    ["app-control", "App control"],
+    ["analytics", "Analytics"],
+    ["growth", "Growth"],
+    ["moderation", "Moderation"],
+    ["automation", "Automation"],
+    ["experiments", "Experiments"],
+  ]],
+  ["System", [
+    ["health", "Health"],
+    ["support", "Support"],
+    ["fraud", "Fraud"],
+    ["api-customers", "API customers"],
+    ["developer", "Developer"],
+    ["system", "System"],
+    ["settings", "Settings"],
+  ]],
 ];
+const SECTIONS = SECTION_GROUPS.flatMap(([, items]) => items);
 
 let me = null;
 let otpChallenge = null;
@@ -87,8 +94,10 @@ async function showApp() {
   $("#app-view").hidden = false;
   $("#whoami").textContent = `${me.email} · ${me.role}`;
   const nav = $("#nav");
-  nav.innerHTML = SECTIONS.map(
-    ([id, label]) => `<button data-section="${id}">${label}</button>`
+  nav.innerHTML = SECTION_GROUPS.map(
+    ([group, items]) =>
+      `<div class="group">${group}</div>` +
+      items.map(([id, label]) => `<button data-section="${id}">${label}</button>`).join("")
   ).join("");
   nav.querySelectorAll("button").forEach((btn) =>
     btn.addEventListener("click", () => go(btn.dataset.section))
@@ -154,7 +163,8 @@ const RENDER = {
     const d = await api("/overview");
     const s = d.stats;
     const subs = d.subscribers.configured
-      ? statCard("Push subscribers", d.subscribers.messageablePlayers, `${d.subscribers.players} devices registered in OneSignal`)
+      ? statCard("Push subscribers", d.subscribers.messageablePlayers,
+          `${d.subscribers.records ?? d.subscribers.players} records · ${d.subscribers.uniquePhones ?? d.subscribers.players} phones${d.subscribers.duplicatesMerged ? ` (${d.subscribers.duplicatesMerged} duplicate${d.subscribers.duplicatesMerged === 1 ? "" : "s"} merged)` : ""}`)
       : statCard("Push subscribers", "—", "Paste the OneSignal key in Settings to see the real count");
     main.innerHTML = `
       <h1>Overview</h1>
@@ -276,7 +286,7 @@ const RENDER = {
       <h1>Notifications</h1>
       <p class="sub">Push via OneSignal (app ${esc(d.onesignalAppId)}).
       ${d.onesignalConfigured
-        ? `Subscribers: <strong>${d.subscribers.configured ? d.subscribers.messageablePlayers : "—"}</strong> messageable devices.`
+        ? `Subscribers: <strong>${d.subscribers.configured ? d.subscribers.messageablePlayers : "—"}</strong> phones (duplicate records merged, so nobody is counted twice).`
         : `<strong>ONESIGNAL_REST_API_KEY is not set</strong> — you can compose and save drafts, but sending stays off until you paste the key in Settings (no redeploy).`}</p>
       <div class="panel">
         <h2 style="margin-top:0">Compose</h2>
@@ -715,10 +725,10 @@ const RENDER = {
     };
     main.innerHTML = `
       <h1>Connected devices</h1>
-      <p class="sub">Live from OneSignal (app <span class="mono">${esc(d.onesignalAppId)}</span>). This is every registered phone — the closest true count of your users until accounts launch.</p>
+      <p class="sub">Live from OneSignal (app <span class="mono">${esc(d.onesignalAppId)}</span>). One row per phone — duplicate records for the same phone (reinstalls, token changes) are merged, so nobody is counted twice.</p>
       ${d.error ? emptyState("Could not load devices", d.error) : ""}
       <div class="cards">
-        ${statCard("Connected phones", d.total)}
+        ${statCard("Connected phones", d.total, `${d.records ?? d.total} records in OneSignal${d.duplicatesMerged ? ` · ${d.duplicatesMerged} duplicate${d.duplicatesMerged === 1 ? "" : "s"} merged` : " · no duplicates"}`)}
         ${statCard("Subscribed to push", d.subscribed)}
         ${statCard("Never subscribed", d.neverSubscribed, "Installed but notifications not allowed")}
         ${statCard("Countries", d.byCountry.length, d.byCountry.map((c) => `${c.country} ${c.devices}`).join(" · "))}
@@ -727,7 +737,7 @@ const RENDER = {
       ${d.devices.length ? `<div class="panel table-wrap"><table>
         <tr><th>Phone</th><th>Country</th><th>Push</th><th>App</th><th>Last active</th><th>Sessions</th></tr>
         ${d.devices.map((x) => `<tr>
-          <td><strong>${esc(x.model)}</strong><br><span class="muted">${esc(x.platform)}${x.osVersion ? " " + esc(x.osVersion) : ""}</span></td>
+          <td><span class="device-name">${esc(x.modelName || x.model)}</span>${x.recordCount > 1 ? ` <span class="badge merged">${x.recordCount} records merged</span>` : ""}<div class="device-code">${esc(x.model)} · ${esc(x.platform)}${x.osVersion ? " " + esc(x.osVersion) : ""}</div></td>
           <td>${esc(x.country || "—")}</td>
           <td><span class="badge ${x.subscribed ? "ok" : "draft"}">${x.subscribed ? "subscribed" : "not subscribed"}</span></td>
           <td>${esc(x.appVersion || "—")}</td>
@@ -763,7 +773,7 @@ const RENDER = {
       </table></div>` : ""}
       ${d.activeDevices.length ? `<h2>Active devices</h2><div class="panel table-wrap"><table>
         <tr><th>Phone</th><th>Country</th><th>Last active</th></tr>
-        ${d.activeDevices.map((x) => `<tr><td>${esc(x.model)}</td><td>${esc(x.country || "—")}</td><td>${esc(fmtDate(x.lastActiveAt))}</td></tr>`).join("")}
+        ${d.activeDevices.map((x) => `<tr><td><span class="device-name">${esc(x.modelName || x.model)}</span><div class="device-code">${esc(x.model)}</div></td><td>${esc(x.country || "—")}</td><td>${esc(fmtDate(x.lastActiveAt))}</td></tr>`).join("")}
       </table></div>` : ""}
       <div class="row" style="margin-top:16px"><button class="btn-ghost" id="l-refresh">Refresh</button></div>`;
     $("#l-refresh").addEventListener("click", () => go("live"));
