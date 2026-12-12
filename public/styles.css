@@ -3,6 +3,9 @@
   --red:#FF151B; --text:#f5f5f7; --muted:#a7a7b3; --green:#27d962; --amber:#ffb020;
 }
 *{box-sizing:border-box}
+/* Author display rules (e.g. .login-wrap{display:grid}) override the UA
+   [hidden] rule, so hidden elements stayed visible. Force it. */
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,-apple-system,sans-serif}
 a{color:var(--red)}
 .logo{display:flex;align-items:center;gap:10px;font-weight:800;font-size:20px}

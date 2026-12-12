@@ -262,3 +262,15 @@ test("health returns real probe shapes", async () => {
     assert.ok(c.url.startsWith("http"));
   }
 });
+
+test("login view actually hides when signed in ([hidden] beats display:grid)", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const css = fs.readFileSync(path.join(__dirname, "..", "public", "styles.css"), "utf8");
+  // .login-wrap sets display:grid, which overrides the UA [hidden] rule;
+  // without this guard the sign-in form stays rendered above the dashboard.
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important\s*\}/);
+  const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf8");
+  assert.match(html, /id="login-view"[^>]*\bhidden\b/);
+  assert.match(html, /id="app-view"[^>]*\bhidden\b/);
+});
