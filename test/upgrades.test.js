@@ -278,3 +278,31 @@ test("SPA uses in-page two-tap confirm, never the native dialog", () => {
   assert.ok(!js.includes("confirm("), "app.js must not call the native confirm dialog");
   assert.match(js, /armConfirm\(b, "Tap again to send/);
 });
+
+test("push payload targets Total Subscriptions on the push channel", () => {
+  // Regression: "Subscribed Users" no longer exists as a segment on this
+  // app, so the send resolved to zero players ("All included players
+  // are not subscribed") despite 5 subscribed phones.
+  const { buildPushPayload } = require("../dist/onesignal");
+  const base = { title: "T", body: "B", targetUserId: null, deepLink: null };
+  const all = buildPushPayload("app-1", { ...base, audience: "all" });
+  assert.deepEqual(all.included_segments, ["Total Subscriptions"]);
+  assert.equal(all.target_channel, "push");
+  assert.equal(all.app_id, "app-1");
+  assert.deepEqual(all.headings, { en: "T" });
+  assert.deepEqual(all.contents, { en: "B" });
+  assert.ok(!("filters" in all) && !("include_aliases" in all));
+
+  const premium = buildPushPayload("app-1", { ...base, audience: "premium" });
+  assert.deepEqual(premium.included_segments, ["Total Subscriptions"]);
+  assert.equal(premium.target_channel, "push");
+  assert.deepEqual(premium.filters,
+    [{ field: "tag", key: "plan", relation: "=", value: "premium" }]);
+
+  const one = buildPushPayload("app-1",
+    { ...base, audience: "user", targetUserId: "u-9", deepLink: "cinemax://x" });
+  assert.deepEqual(one.include_aliases, { external_id: ["u-9"] });
+  assert.equal(one.target_channel, "push");
+  assert.equal(one.url, "cinemax://x");
+  assert.ok(!("included_segments" in one));
+});

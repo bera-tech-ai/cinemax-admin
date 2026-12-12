@@ -14,34 +14,49 @@ export interface SendResult {
   notConfigured?: boolean;
 }
 
-export async function sendPush(creds: OneSignalCreds, opts: {
+export interface PushOpts {
   title: string;
   body: string;
   audience: string; // all | premium | user
   targetUserId: string | null;
   deepLink: string | null;
-}): Promise<SendResult> {
-  if (!creds.restApiKey) {
-    return { ok: false, onesignalId: null, notConfigured: true, error: NOT_CONFIGURED };
-  }
+}
 
+// Audience targeting, per OneSignal's current API. The old default
+// segment name "Subscribed Users" no longer exists on this app (its
+// segments are Total/Active/Engaged/Inactive Users), so targeting it
+// resolved to zero players: "All included players are not subscribed"
+// even with 5 subscribed phones. "Total Subscriptions" is the current
+// built-in segment for every subscribed push user; target_channel
+// pins the send to push so it can't resolve against other channels.
+export function buildPushPayload(appId: string, opts: PushOpts): Record<string, unknown> {
   const payload: Record<string, unknown> = {
-    app_id: creds.appId,
+    app_id: appId,
     headings: { en: opts.title },
     contents: { en: opts.body },
+    target_channel: "push",
   };
   if (opts.deepLink) payload.url = opts.deepLink;
 
   if (opts.audience === "user" && opts.targetUserId) {
     // App must call OneSignal.login(userId) for this to reach one person.
     payload.include_aliases = { external_id: [opts.targetUserId] };
-    payload.target_channel = "push";
   } else if (opts.audience === "premium") {
     // App must tag premium users with plan=premium in OneSignal.
+    payload.included_segments = ["Total Subscriptions"];
     payload.filters = [{ field: "tag", key: "plan", relation: "=", value: "premium" }];
   } else {
-    payload.included_segments = ["Subscribed Users"];
+    payload.included_segments = ["Total Subscriptions"];
   }
+  return payload;
+}
+
+export async function sendPush(creds: OneSignalCreds, opts: PushOpts): Promise<SendResult> {
+  if (!creds.restApiKey) {
+    return { ok: false, onesignalId: null, notConfigured: true, error: NOT_CONFIGURED };
+  }
+
+  const payload = buildPushPayload(creds.appId, opts);
 
   try {
     const res = await fetch("https://onesignal.com/api/v1/notifications", {
