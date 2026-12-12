@@ -1,5 +1,8 @@
 "use strict";
-import { config, hasOneSignalKey } from "./config";
+// Credentials come from dashboard Settings (encrypted in DB), env as fallback,
+// resolved by routes and passed in. No key = honest "not configured".
+export interface OneSignalCreds { appId: string; restApiKey: string; }
+const NOT_CONFIGURED = "OneSignal key is not set. Open Settings in this dashboard, paste the OneSignal REST API key and save — it switches on immediately, no redeploy.";
 
 // OneSignal push sending. Wired and ready, but it only actually sends when
 // Bera has set ONESIGNAL_REST_API_KEY himself. Without the key every send
@@ -11,25 +14,19 @@ export interface SendResult {
   notConfigured?: boolean;
 }
 
-export async function sendPush(opts: {
+export async function sendPush(creds: OneSignalCreds, opts: {
   title: string;
   body: string;
   audience: string; // all | premium | user
   targetUserId: string | null;
   deepLink: string | null;
 }): Promise<SendResult> {
-  if (!hasOneSignalKey) {
-    return {
-      ok: false,
-      onesignalId: null,
-      notConfigured: true,
-      error:
-        "ONESIGNAL_REST_API_KEY is not set. Add it in Vercel env (OneSignal dashboard → Settings → Keys & IDs) and this send will go out for real.",
-    };
+  if (!creds.restApiKey) {
+    return { ok: false, onesignalId: null, notConfigured: true, error: NOT_CONFIGURED };
   }
 
   const payload: Record<string, unknown> = {
-    app_id: config.onesignalAppId,
+    app_id: creds.appId,
     headings: { en: opts.title },
     contents: { en: opts.body },
   };
@@ -51,7 +48,7 @@ export async function sendPush(opts: {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Basic ${config.onesignalRestApiKey}`,
+        Authorization: `Basic ${creds.restApiKey}`,
       },
       body: JSON.stringify(payload),
     });
@@ -70,13 +67,13 @@ export async function sendPush(opts: {
 }
 
 // Subscriber counts — only when the REST key is available. Never invented.
-export async function subscriberStats(): Promise<
+export async function subscriberStats(creds: OneSignalCreds): Promise<
   { configured: false } | { configured: true; players: number; messageablePlayers: number }
 > {
-  if (!hasOneSignalKey) return { configured: false };
+  if (!creds.restApiKey) return { configured: false };
   try {
-    const res = await fetch(`https://onesignal.com/api/v1/apps/${config.onesignalAppId}`, {
-      headers: { Authorization: `Basic ${config.onesignalRestApiKey}` },
+    const res = await fetch(`https://onesignal.com/api/v1/apps/${creds.appId}`, {
+      headers: { Authorization: `Basic ${creds.restApiKey}` },
     });
     if (!res.ok) return { configured: false };
     const data = (await res.json()) as Record<string, unknown>;
@@ -87,5 +84,117 @@ export async function subscriberStats(): Promise<
     };
   } catch {
     return { configured: false };
+  }
+}
+
+// ---------------- Connected devices (OneSignal players) ----------------
+
+export interface DeviceRecord {
+  id: string;
+  model: string;
+  platform: string;
+  osVersion: string | null;
+  appVersion: string | null;
+  country: string | null;
+  language: string | null;
+  subscribed: boolean;
+  invalid: boolean;
+  sessionCount: number;
+  lastActiveAt: string | null;
+  createdAt: string | null;
+  externalId: string | null;
+  tags: Record<string, string>;
+}
+
+const DEVICE_TYPES: Record<number, string> = {
+  0: "iOS", 1: "Android", 2: "Amazon", 3: "Windows Phone", 4: "Chrome Web",
+  5: "Chrome Web", 6: "Windows", 7: "Safari", 8: "Firefox", 9: "macOS",
+  10: "Alexa", 11: "Email", 12: "Huawei", 13: "SMS", 14: "WhatsApp",
+};
+
+function unixToIso(v: unknown): string | null {
+  const n = Number(v || 0);
+  return n > 0 ? new Date(n * 1000).toISOString() : null;
+}
+
+export function mapPlayer(p: Record<string, unknown>): DeviceRecord {
+  const notificationTypes = Number(p.notification_types ?? 0);
+  return {
+    id: String(p.id || ""),
+    model: String(p.device_model || "Unknown device"),
+    platform: DEVICE_TYPES[Number(p.device_type)] || `Type ${p.device_type}`,
+    osVersion: p.device_os ? String(p.device_os) : null,
+    appVersion: p.game_version ? String(p.game_version) : null,
+    country: p.country ? String(p.country) : null,
+    language: p.language ? String(p.language) : null,
+    subscribed: notificationTypes > 0 && !p.invalid_identifier,
+    invalid: Boolean(p.invalid_identifier),
+    sessionCount: Number(p.session_count || 0),
+    lastActiveAt: unixToIso(p.last_active),
+    createdAt: unixToIso(p.created_at),
+    externalId: p.external_user_id ? String(p.external_user_id) : null,
+    tags: (p.tags && typeof p.tags === "object" ? p.tags : {}) as Record<string, string>,
+  };
+}
+
+export interface DevicesResult {
+  configured: boolean;
+  error: string | null;
+  total: number;
+  subscribed: number;
+  neverSubscribed: number;
+  devices: DeviceRecord[];
+  byCountry: { country: string; devices: number }[];
+  byModel: { model: string; devices: number }[];
+  byPlatform: { platform: string; devices: number }[];
+  byAppVersion: { version: string; devices: number }[];
+}
+
+function tally<T extends string>(devices: DeviceRecord[], pick: (d: DeviceRecord) => string | null, label: T) {
+  const map = new Map<string, number>();
+  for (const d of devices) {
+    const k = pick(d) || "Unknown";
+    map.set(k, (map.get(k) || 0) + 1);
+  }
+  return [...map.entries()]
+    .map(([k, n]) => ({ [label]: k, devices: n }) as Record<T, string> & { devices: number })
+    .sort((a, b) => b.devices - a.devices);
+}
+
+export async function listDevices(creds: OneSignalCreds): Promise<DevicesResult> {
+  const empty: DevicesResult = {
+    configured: false, error: null, total: 0, subscribed: 0, neverSubscribed: 0,
+    devices: [], byCountry: [], byModel: [], byPlatform: [], byAppVersion: [],
+  };
+  if (!creds.restApiKey) return { ...empty, error: NOT_CONFIGURED };
+  try {
+    const devices: DeviceRecord[] = [];
+    let offset = 0;
+    for (let page = 0; page < 10; page++) {
+      const res = await fetch(
+        `https://onesignal.com/api/v1/players?app_id=${encodeURIComponent(creds.appId)}&limit=300&offset=${offset}`,
+        { headers: { Authorization: `Basic ${creds.restApiKey}` } }
+      );
+      if (!res.ok) {
+        return { ...empty, configured: true, error: `OneSignal refused the device list (HTTP ${res.status}). Check the REST API key in Settings.` };
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      const players = Array.isArray(data.players) ? (data.players as Record<string, unknown>[]) : [];
+      devices.push(...players.map(mapPlayer));
+      offset += players.length;
+      if (players.length < 300) break;
+    }
+    devices.sort((a, b) => (b.lastActiveAt || "").localeCompare(a.lastActiveAt || ""));
+    const subscribed = devices.filter((d) => d.subscribed).length;
+    return {
+      configured: true, error: null, total: devices.length, subscribed,
+      neverSubscribed: devices.length - subscribed, devices,
+      byCountry: tally(devices, (d) => d.country, "country"),
+      byModel: tally(devices, (d) => d.model, "model"),
+      byPlatform: tally(devices, (d) => d.platform, "platform"),
+      byAppVersion: tally(devices, (d) => d.appVersion, "version"),
+    };
+  } catch (err) {
+    return { ...empty, configured: true, error: `Could not reach OneSignal: ${(err as Error).message}` };
   }
 }

@@ -11,9 +11,11 @@ import {
   verifySession,
   verifyTotp,
 } from "./auth";
-import { config, hasAdminLogin, hasDatabase, hasOneSignalKey, hasPayHero } from "./config";
+import { config, hasAdminLogin, hasDatabase } from "./config";
+import { randomUUID } from "node:crypto";
+import { getSetting, getSettings, listSettingStates, saveSetting } from "./settings";
 import { fetchManifest, runHealthChecks } from "./health";
-import { sendPush, subscriberStats } from "./onesignal";
+import { listDevices, sendPush, subscriberStats } from "./onesignal";
 import { Store, publicAppUser } from "./store";
 
 const COOKIE = "cinemax_admin_session";
@@ -89,16 +91,49 @@ export function buildRouter(store: Store): Router {
       });
     };
 
+  // Effective runtime config: dashboard Settings win, env is fallback.
+  const onesignalCreds = async () => {
+    const v = await getSettings(store, ["ONESIGNAL_APP_ID", "ONESIGNAL_REST_API_KEY"]);
+    return { appId: v.ONESIGNAL_APP_ID, restApiKey: v.ONESIGNAL_REST_API_KEY };
+  };
+  const payheroCreds = async () => {
+    const v = await getSettings(store, ["PAYHERO_USERNAME", "PAYHERO_PASSWORD", "PAYHERO_CHANNEL_ID", "PUBLIC_URL"]);
+    return { username: v.PAYHERO_USERNAME, password: v.PAYHERO_PASSWORD,
+      channelId: v.PAYHERO_CHANNEL_ID, publicUrl: v.PUBLIC_URL.replace(/\/$/, ""),
+      configured: Boolean(v.PAYHERO_USERNAME && v.PAYHERO_PASSWORD && v.PAYHERO_CHANNEL_ID) };
+  };
+
+  // Generic JSON lists stored in app_config (collections, rules, flags,
+  // support tickets, reports, changelog, FAQ, referrals). Real persistence,
+  // honest empty states until the app feeds them.
+  type Item = Record<string, unknown> & { id: string; createdAt: string };
+  const getList = async (key: string): Promise<Item[]> => {
+    const saved = await store.getConfig(key).catch(() => null);
+    const items = saved?.items;
+    return Array.isArray(items) ? (items as Item[]) : [];
+  };
+  const saveList = async (key: string, items: Item[], actor: string): Promise<void> => {
+    await store.setConfig(key, { items: items.slice(0, 500) }, actor);
+  };
+  const fireWebhook = async (event: string, data: Record<string, unknown>): Promise<void> => {
+    const url = await getSetting(store, "WEBHOOK_URL").catch(() => "");
+    if (!url) return;
+    await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event, at: new Date().toISOString(), data }),
+      signal: AbortSignal.timeout(8000) }).catch(() => undefined);
+  };
+
   // ---------------- Auth ----------------
-  router.get("/auth/status", (_req, res) => {
+  router.get("/auth/status", wrap(async (_req, res) => {
+    const [creds, payhero] = await Promise.all([onesignalCreds(), payheroCreds()]);
     res.json({
       loginConfigured: hasAdminLogin,
       databaseConnected: hasDatabase,
       store: store.kind,
-      onesignalConfigured: hasOneSignalKey,
-      payheroConfigured: hasPayHero,
+      onesignalConfigured: Boolean(creds.restApiKey),
+      payheroConfigured: payhero.configured,
     });
-  });
+  }));
 
   router.post(
     "/auth/login",
@@ -212,16 +247,18 @@ export function buildRouter(store: Store): Router {
     "/overview",
     requireAdmin,
     wrap(async (_req, res) => {
+      const creds = await onesignalCreds();
       const [stats, subscribers, manifest] = await Promise.all([
         store.overview(),
-        subscriberStats(),
+        subscriberStats(creds),
         fetchManifest(),
       ]);
       res.json({
         stats,
         accountsLaunched: stats.totalUsers > 0,
         subscribers,
-        onesignalAppId: config.onesignalAppId,
+        onesignalAppId: creds.appId,
+        onesignalConfigured: Boolean(creds.restApiKey),
         liveAppVersion: manifest.manifest?.version || null,
         databaseConnected: hasDatabase,
       });
@@ -292,6 +329,8 @@ export function buildRouter(store: Store): Router {
     wrap(async (req, res) => {
       const payments = await store.listPayments(String(req.query.status || ""));
       const all = await store.listPayments("");
+      const payhero = await payheroCreds();
+      const users = await store.listAppUsers("", "");
       res.json({
         payments,
         totals: {
@@ -301,7 +340,14 @@ export function buildRouter(store: Store): Router {
           pending: all.filter((p) => p.status === "pending").length,
           refunded: all.filter((p) => p.status === "refunded").length,
         },
-        payheroConfigured: hasPayHero,
+        payheroConfigured: payhero.configured,
+        revenueByPlan: Object.entries(all.filter((p) => p.status === "success")
+          .reduce<Record<string, number>>((m, p) => { m[p.plan] = (m[p.plan] || 0) + p.amount; return m; }, {}))
+          .map(([plan, revenueKes]) => ({ plan, revenueKes })),
+        premiumExpiring: users.filter((u) => u.plan === "premium" && u.premiumUntil &&
+          new Date(u.premiumUntil).getTime() > Date.now() &&
+          new Date(u.premiumUntil).getTime() < Date.now() + 7 * 864e5)
+          .map((u) => ({ email: u.email, premiumUntil: u.premiumUntil })),
       });
     })
   );
@@ -339,8 +385,9 @@ export function buildRouter(store: Store): Router {
     "/notifications",
     requireAdmin,
     wrap(async (_req, res) => {
-      const [history, subscribers] = await Promise.all([store.listNotifications(), subscriberStats()]);
-      res.json({ history, subscribers, onesignalConfigured: hasOneSignalKey, onesignalAppId: config.onesignalAppId });
+      const creds = await onesignalCreds();
+      const [history, subscribers] = await Promise.all([store.listNotifications(), subscriberStats(creds)]);
+      res.json({ history, subscribers, onesignalConfigured: Boolean(creds.restApiKey), onesignalAppId: creds.appId });
     })
   );
 
@@ -385,7 +432,7 @@ export function buildRouter(store: Store): Router {
         res.status(400).json({ error: "Already sent — create a new one to send again" });
         return;
       }
-      const result = await sendPush({
+      const result = await sendPush(await onesignalCreds(), {
         title: record.title,
         body: record.body,
         audience: record.audience,
@@ -434,8 +481,8 @@ export function buildRouter(store: Store): Router {
     requireWriter,
     wrap(async (req, res) => {
       const kind = String(req.body?.kind || "");
-      if (!["feature", "pin_drama", "hide"].includes(kind)) {
-        res.status(400).json({ error: "Kind must be feature, pin_drama or hide" });
+      if (!["feature", "pin_drama", "hide", "kids_hide", "age_gate"].includes(kind)) {
+        res.status(400).json({ error: "Kind must be feature, pin_drama, hide, kids_hide or age_gate" });
         return;
       }
       const titleId = String(req.body?.titleId || "").trim();
@@ -516,11 +563,21 @@ export function buildRouter(store: Store): Router {
     wrap(async (_req, res) => {
       const saved = await store.getConfig("app_control");
       const controls = await store.listContentControls();
+      const [collections, flags, changelog, faq, supportEmail] = await Promise.all([
+        getList("collections"), getList("feature_flags"), getList("changelog"),
+        getList("faq"), getSetting(store, "SUPPORT_EMAIL")]);
+      const now = Date.now();
       res.json({
         ...(saved || defaultAppControl),
         featured: controls.filter((c) => c.kind === "feature" && c.active),
         pinnedDramas: controls.filter((c) => c.kind === "pin_drama" && c.active),
         hiddenTitleIds: controls.filter((c) => c.kind === "hide" && c.active).map((c) => c.titleId),
+        collections: collections.filter((c) => c.active !== false &&
+          (!c.startsAt || new Date(String(c.startsAt)).getTime() <= now) &&
+          (!c.endsAt || new Date(String(c.endsAt)).getTime() >= now)),
+        featureFlags: Object.fromEntries(flags.filter((f) => f.active !== false)
+          .map((f) => [String(f.key), { enabled: Boolean(f.enabled), rolloutPercent: Number(f.rolloutPercent ?? 100) }])),
+        changelog, faq, supportEmail: supportEmail || null,
       });
     })
   );
@@ -535,8 +592,8 @@ export function buildRouter(store: Store): Router {
         checks,
         database: { connected: hasDatabase, store: store.kind },
         dashboardUptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-        onesignalConfigured: hasOneSignalKey,
-        payheroConfigured: hasPayHero,
+        onesignalConfigured: Boolean((await onesignalCreds()).restApiKey),
+        payheroConfigured: (await payheroCreds()).configured,
       });
     })
   );
@@ -565,8 +622,10 @@ export function buildRouter(store: Store): Router {
     "/growth",
     requireAdmin,
     wrap(async (_req, res) => {
-      const [promos, counts] = await Promise.all([store.listPromos(), store.growthCounts()]);
-      res.json({ promos, counts });
+      const [promos, counts, referrals, summary] = await Promise.all([
+        store.listPromos(), store.growthCounts(), getList("referrals"), store.analytics()]);
+      res.json({ promos, counts: { ...counts, referrals: counts.referrals + referrals.length },
+        referrals, topShared: summary.topShared });
     })
   );
 
@@ -796,27 +855,28 @@ export function buildRouter(store: Store): Router {
         userId: user.id, amount, phone, reference: null, checkoutId: null,
         status: "pending", plan: "premium",
       });
-      if (!hasPayHero) {
+      const payhero = await payheroCreds();
+      if (!payhero.configured) {
         res.status(201).json({
           payment,
-          note: "Payment recorded as pending. PayHero env vars are not set yet, so no M-Pesa prompt was sent — set PAYHERO_USERNAME/PASSWORD/CHANNEL_ID to go live.",
+          note: "Payment recorded as pending. PayHero is not set yet, so no M-Pesa prompt was sent — add it in the admin Settings to go live.",
         });
         return;
       }
       // PayHero STK push (same provider as the Cinemax API).
       try {
-        const auth = Buffer.from(`${config.payheroUsername}:${config.payheroPassword}`).toString("base64");
+        const auth = Buffer.from(`${payhero.username}:${payhero.password}`).toString("base64");
         const stk = await fetch("https://backend.payhero.co.ke/api/v2/payments", {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Basic ${auth}` },
           body: JSON.stringify({
             amount,
             phone_number: phone,
-            channel_id: Number(config.payheroChannelId),
+            channel_id: Number(payhero.channelId),
             provider: "m-pesa",
             external_reference: payment.id,
             customer_name: user.name || user.email,
-            callback_url: config.publicUrl ? `${config.publicUrl}/api/app/payments/callback` : undefined,
+            callback_url: payhero.publicUrl ? `${payhero.publicUrl}/api/app/payments/callback` : undefined,
           }),
         });
         const data = (await stk.json().catch(() => ({}))) as Record<string, unknown>;
@@ -849,6 +909,7 @@ export function buildRouter(store: Store): Router {
         await store.setPaymentStatus(payment.id, "success", reference);
         await store.grantPremium(payment.userId, 30);
         await store.audit("payhero", "payment_success", `${payment.userEmail} KES ${payment.amount}`);
+        void fireWebhook("payment_success", { email: payment.userEmail, amount: payment.amount });
       } else if (!success && payment.status === "pending") {
         await store.setPaymentStatus(payment.id, "failed", reference);
       }
@@ -894,6 +955,355 @@ export function buildRouter(store: Store): Router {
       res.json({ ok: true });
     })
   );
+
+  // ---------------- Settings (dashboard-managed config) ----------------
+  router.get(
+    "/settings",
+    requireAdmin,
+    wrap(async (_req, res) => {
+      res.json({
+        settings: await listSettingStates(store),
+        note: "Saved here, encrypted in the database, effective immediately — no Vercel env, no redeploy. Admin email/password stay in env because they are the login itself. Env vars still work as fallback; a value saved here wins. Secrets are never shown again after saving, only the last 4 characters.",
+      });
+    })
+  );
+
+  router.put(
+    "/settings/:key",
+    requireAdmin,
+    requireOwner,
+    wrap(async (req, res) => {
+      const value = String(req.body?.value || "").trim();
+      try {
+        const state = await saveSetting(store, req.params.key, value, req.admin!.email);
+        res.json({ setting: state });
+      } catch (err) {
+        if ((err as Error).message === "unknown_setting") {
+          res.status(400).json({ error: "Unknown setting" });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  // ---------------- Connected devices (OneSignal) ----------------
+  router.get(
+    "/devices",
+    requireAdmin,
+    wrap(async (_req, res) => {
+      const creds = await onesignalCreds();
+      const result = await listDevices(creds);
+      res.json({ ...result, onesignalAppId: creds.appId });
+    })
+  );
+
+  // ---------------- Live now ----------------
+  router.get(
+    "/live",
+    requireAdmin,
+    wrap(async (_req, res) => {
+      const creds = await onesignalCreds();
+      const [events, devices] = await Promise.all([
+        store.recentEvents(15),
+        listDevices(creds),
+      ]);
+      const watching = events.filter((e) => e.kind === "watch");
+      const byTitle = new Map<string, { titleName: string; viewers: number }>();
+      for (const e of watching) {
+        const k = e.titleId || e.titleName || "unknown";
+        const row = byTitle.get(k) || { titleName: e.titleName || k, viewers: 0 };
+        row.viewers += 1;
+        byTitle.set(k, row);
+      }
+      const activeDevices = devices.devices.filter(
+        (d) => d.lastActiveAt && Date.now() - new Date(d.lastActiveAt).getTime() < 15 * 60000
+      );
+      res.json({
+        windowMinutes: 15,
+        watchingNow: [...byTitle.values()].sort((a, b) => b.viewers - a.viewers),
+        recentEvents: events.slice(0, 50),
+        activeDevices,
+        devicesConfigured: devices.configured,
+        note: events.length === 0
+          ? "No app events in the last 15 minutes. Live watching fills in once the app reports watch/open events (POST /api/app/event is ready). Device activity above is real OneSignal last-active data."
+          : null,
+      });
+    })
+  );
+
+  // ---------------- Collections + scheduling ----------------
+  router.get("/collections", requireAdmin, wrap(async (_req, res) => {
+    res.json({ collections: await getList("collections") });
+  }));
+  router.post("/collections", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const name = String(req.body?.name || "").trim();
+    if (!name) { res.status(400).json({ error: "Collection name is needed" }); return; }
+    const items = await getList("collections");
+    const item: Item = {
+      id: randomUUID(), createdAt: new Date().toISOString(), name,
+      titleIds: String(req.body?.titleIds || "").split(/[,\s]+/).filter(Boolean),
+      startsAt: String(req.body?.startsAt || "") || null,
+      endsAt: String(req.body?.endsAt || "") || null,
+      active: true,
+    };
+    items.unshift(item);
+    await saveList("collections", items, req.admin!.email);
+    await store.audit(req.admin!.email, "collection_create", name);
+    res.json({ collection: item });
+  }));
+  router.post("/collections/:id/active", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = await getList("collections");
+    const item = items.find((i) => i.id === req.params.id);
+    if (!item) { res.status(404).json({ error: "Collection not found" }); return; }
+    item.active = Boolean(req.body?.active);
+    await saveList("collections", items, req.admin!.email);
+    await store.audit(req.admin!.email, "collection_toggle", `${String(item.name)} active=${item.active}`);
+    res.json({ collection: item });
+  }));
+  router.delete("/collections/:id", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = (await getList("collections")).filter((i) => i.id !== req.params.id);
+    await saveList("collections", items, req.admin!.email);
+    await store.audit(req.admin!.email, "collection_delete", req.params.id);
+    res.json({ ok: true });
+  }));
+
+  // ---------------- Automation rules ----------------
+  const AUTOMATION_KINDS: Record<string, { label: string; title: string; body: string; audience: string }> = {
+    new_episode: { label: "New drama episode", title: "New episode just dropped", body: "Open Cinemax and keep watching your drama.", audience: "all" },
+    winback: { label: "Win-back (7 days away)", title: "We saved your spot", body: "New movies and dramas landed while you were away. Come see.", audience: "all" },
+    premium_expiry: { label: "Premium expiry reminder", title: "Your premium ends soon", body: "Renew in the app to keep locked episodes and priority downloads.", audience: "premium" },
+    continue_watching: { label: "Continue watching", title: "Pick up where you left off", body: "Your next episode is waiting in Cinemax.", audience: "all" },
+  };
+  router.get("/automation", requireAdmin, wrap(async (_req, res) => {
+    const [rules, users] = await Promise.all([getList("automation_rules"), store.listAppUsers("", "")]);
+    const now = Date.now();
+    res.json({
+      rules, kinds: AUTOMATION_KINDS,
+      signals: {
+        premiumExpiring7d: users.filter((u) => u.plan === "premium" && u.premiumUntil &&
+          new Date(u.premiumUntil).getTime() > now && new Date(u.premiumUntil).getTime() < now + 7 * 864e5).length,
+        inactive7d: users.filter((u) => !u.lastSeenAt || new Date(u.lastSeenAt).getTime() < now - 7 * 864e5).length,
+        totalUsers: users.length,
+      },
+      note: "Rules are stored now. Running a rule creates a ready-to-send draft in Notifications (never auto-sends) — you confirm the send. Fully automatic sending starts once the app reports episode/account events.",
+    });
+  }));
+  router.post("/automation", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const kind = String(req.body?.kind || "");
+    if (!AUTOMATION_KINDS[kind]) { res.status(400).json({ error: "Unknown automation kind" }); return; }
+    const items = await getList("automation_rules");
+    const item: Item = { id: randomUUID(), createdAt: new Date().toISOString(), kind,
+      label: AUTOMATION_KINDS[kind].label, active: true, lastRunAt: null, runs: 0 };
+    items.unshift(item);
+    await saveList("automation_rules", items, req.admin!.email);
+    await store.audit(req.admin!.email, "automation_create", kind);
+    res.json({ rule: item });
+  }));
+  router.post("/automation/:id/active", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = await getList("automation_rules");
+    const item = items.find((i) => i.id === req.params.id);
+    if (!item) { res.status(404).json({ error: "Rule not found" }); return; }
+    item.active = Boolean(req.body?.active);
+    await saveList("automation_rules", items, req.admin!.email);
+    res.json({ rule: item });
+  }));
+  router.post("/automation/:id/run", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = await getList("automation_rules");
+    const item = items.find((i) => i.id === req.params.id);
+    if (!item) { res.status(404).json({ error: "Rule not found" }); return; }
+    const tpl = AUTOMATION_KINDS[String(item.kind)];
+    const draft = await store.createNotification({
+      title: tpl.title, body: tpl.body, audience: tpl.audience,
+      targetUserId: null, deepLink: null, createdBy: req.admin!.email,
+    });
+    item.lastRunAt = new Date().toISOString();
+    item.runs = Number(item.runs || 0) + 1;
+    await saveList("automation_rules", items, req.admin!.email);
+    await store.audit(req.admin!.email, "automation_run", `${String(item.kind)} → draft ${draft.id}`);
+    res.json({ ok: true, draftId: draft.id, note: "Draft created in Notifications. Review and tap Send there — nothing was sent yet." });
+  }));
+
+  // ---------------- Experiments / feature flags ----------------
+  router.get("/experiments", requireAdmin, wrap(async (_req, res) => {
+    res.json({ flags: await getList("feature_flags"),
+      note: "Flags are published to the app via /api/app/config. Rollout % is honoured once the app checks flags." });
+  }));
+  router.post("/experiments", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const key = String(req.body?.key || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    if (!key) { res.status(400).json({ error: "Flag key is needed (letters, numbers, - _)" }); return; }
+    const items = await getList("feature_flags");
+    const existing = items.find((i) => i.key === key);
+    const rollout = Math.max(0, Math.min(100, Number(req.body?.rolloutPercent ?? 100)));
+    if (existing) {
+      existing.enabled = Boolean(req.body?.enabled);
+      existing.rolloutPercent = rollout;
+      existing.active = true;
+    } else {
+      items.unshift({ id: randomUUID(), createdAt: new Date().toISOString(), key,
+        description: String(req.body?.description || ""), enabled: Boolean(req.body?.enabled),
+        rolloutPercent: rollout, active: true });
+    }
+    await saveList("feature_flags", items, req.admin!.email);
+    await store.audit(req.admin!.email, "flag_save", `${key} enabled=${Boolean(req.body?.enabled)} rollout=${rollout}%`);
+    res.json({ flags: items });
+  }));
+  router.delete("/experiments/:id", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = (await getList("feature_flags")).filter((i) => i.id !== req.params.id);
+    await saveList("feature_flags", items, req.admin!.email);
+    await store.audit(req.admin!.email, "flag_delete", req.params.id);
+    res.json({ ok: true });
+  }));
+
+  // ---------------- Support inbox + FAQ ----------------
+  router.get("/support", requireAdmin, wrap(async (_req, res) => {
+    const [tickets, faq] = await Promise.all([getList("support_tickets"), getList("faq")]);
+    res.json({ tickets, faq,
+      note: "Tickets arrive via POST /api/app/support once the app help screen ships. FAQ below is published to the app immediately via /api/app/config." });
+  }));
+  router.post("/support/:id/reply", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = await getList("support_tickets");
+    const item = items.find((i) => i.id === req.params.id);
+    if (!item) { res.status(404).json({ error: "Ticket not found" }); return; }
+    item.reply = String(req.body?.reply || "").trim();
+    item.status = String(req.body?.status || "answered");
+    item.repliedAt = new Date().toISOString();
+    item.repliedBy = req.admin!.email;
+    await saveList("support_tickets", items, req.admin!.email);
+    await store.audit(req.admin!.email, "support_reply", String(item.email || item.id));
+    res.json({ ticket: item });
+  }));
+  router.post("/support/faq", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const question = String(req.body?.question || "").trim();
+    const answer = String(req.body?.answer || "").trim();
+    if (!question || !answer) { res.status(400).json({ error: "Question and answer are both needed" }); return; }
+    const items = await getList("faq");
+    items.push({ id: randomUUID(), createdAt: new Date().toISOString(), question, answer });
+    await saveList("faq", items, req.admin!.email);
+    await store.audit(req.admin!.email, "faq_add", question.slice(0, 80));
+    res.json({ faq: items });
+  }));
+  router.delete("/support/faq/:id", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = (await getList("faq")).filter((i) => i.id !== req.params.id);
+    await saveList("faq", items, req.admin!.email);
+    res.json({ ok: true });
+  }));
+
+  // ---------------- Moderation ----------------
+  router.get("/moderation", requireAdmin, wrap(async (_req, res) => {
+    const [reports, blocked] = await Promise.all([getList("moderation_reports"), getList("blocked_words")]);
+    res.json({ reports, blockedWords: blocked.map((b) => String(b.word)),
+      note: "Reports arrive via POST /api/app/report once comments launch. Blocked words are stored now and enforced by the app/backend when comments go live." });
+  }));
+  router.post("/moderation/blocked-words", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const words = String(req.body?.words || "").split(/[,\n]+/).map((w) => w.trim().toLowerCase()).filter(Boolean);
+    const items = words.map((word) => ({ id: randomUUID(), createdAt: new Date().toISOString(), word }));
+    await saveList("blocked_words", items, req.admin!.email);
+    await store.audit(req.admin!.email, "blocked_words", `${words.length} words`);
+    res.json({ blockedWords: words });
+  }));
+  router.post("/moderation/:id/resolve", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const items = await getList("moderation_reports");
+    const item = items.find((i) => i.id === req.params.id);
+    if (!item) { res.status(404).json({ error: "Report not found" }); return; }
+    item.status = String(req.body?.status || "resolved");
+    item.resolvedBy = req.admin!.email;
+    item.resolvedAt = new Date().toISOString();
+    await saveList("moderation_reports", items, req.admin!.email);
+    await store.audit(req.admin!.email, "moderation_resolve", `${item.id} → ${String(item.status)}`);
+    res.json({ report: item });
+  }));
+
+  // ---------------- Fraud & abuse signals ----------------
+  router.get("/fraud", requireAdmin, wrap(async (_req, res) => {
+    const [users, payments] = await Promise.all([store.listAppUsers("", ""), store.listPayments("")]);
+    const phoneCounts = new Map<string, number>();
+    for (const p of payments) phoneCounts.set(p.phone, (phoneCounts.get(p.phone) || 0) + 1);
+    const failedByPhone = new Map<string, number>();
+    for (const p of payments.filter((x) => x.status === "failed"))
+      failedByPhone.set(p.phone, (failedByPhone.get(p.phone) || 0) + 1);
+    res.json({
+      bannedUsers: users.filter((u) => u.banned).map(publicAppUser),
+      repeatPhones: [...phoneCounts.entries()].filter(([, n]) => n >= 3)
+        .map(([phone, paymentsCount]) => ({ phone, payments: paymentsCount })),
+      failedPhones: [...failedByPhone.entries()].filter(([, n]) => n >= 2)
+        .map(([phone, failures]) => ({ phone, failures })),
+      refunded: payments.filter((p) => p.status === "refunded"),
+      note: users.length === 0
+        ? "No accounts yet, so no abuse signals to show. Shared-account and device-count flags switch on when accounts + device reporting launch."
+        : "Signals from real account/payment records. Shared-account device flags need app device reporting.",
+    });
+  }));
+
+  // ---------------- Changelog + webhook test (Developer) ----------------
+  router.get("/developer", requireAdmin, wrap(async (_req, res) => {
+    const [changelog, webhook] = await Promise.all([
+      getList("changelog"), getSetting(store, "WEBHOOK_URL")]);
+    res.json({ changelog, webhookSet: Boolean(webhook),
+      note: "Changelog is published to the app via /api/app/config (update popup notes). Webhook URL is set in Settings; events POST as JSON." });
+  }));
+  router.post("/developer/changelog", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const version = String(req.body?.version || "").trim();
+    const notes = String(req.body?.notes || "").trim();
+    if (!version || !notes) { res.status(400).json({ error: "Version and notes are both needed" }); return; }
+    const items = await getList("changelog");
+    items.unshift({ id: randomUUID(), createdAt: new Date().toISOString(), version, notes });
+    await saveList("changelog", items, req.admin!.email);
+    await store.audit(req.admin!.email, "changelog_add", version);
+    res.json({ changelog: items });
+  }));
+  router.post("/developer/webhook-test", requireAdmin, requireWriter, wrap(async (req, res) => {
+    const url = await getSetting(store, "WEBHOOK_URL");
+    if (!url) { res.status(400).json({ error: "Set WEBHOOK_URL in Settings first" }); return; }
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "test", at: new Date().toISOString(), data: { from: "Cinemax Admin" } }),
+        signal: AbortSignal.timeout(8000) });
+      await store.audit(req.admin!.email, "webhook_test", `HTTP ${r.status}`);
+      res.json({ ok: r.ok, status: r.status });
+    } catch (err) {
+      res.status(502).json({ error: `Webhook unreachable: ${(err as Error).message}` });
+    }
+  }));
+
+  // ---------------- App-facing ingestion: support, reports, referrals ----------------
+  router.post("/app/support", wrap(async (req, res) => {
+    const message = String(req.body?.message || "").trim();
+    if (!message) { res.status(400).json({ error: "message is needed" }); return; }
+    const items = await getList("support_tickets");
+    const item: Item = { id: randomUUID(), createdAt: new Date().toISOString(),
+      email: String(req.body?.email || "") || null,
+      userId: String(req.body?.userId || "") || null,
+      message: message.slice(0, 2000), status: "open", reply: null };
+    items.unshift(item);
+    await saveList("support_tickets", items, "app");
+    void fireWebhook("support_ticket", { email: item.email, message: String(item.message).slice(0, 200) });
+    res.status(201).json({ ok: true, ticketId: item.id });
+  }));
+  router.post("/app/report", wrap(async (req, res) => {
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) { res.status(400).json({ error: "reason is needed" }); return; }
+    const items = await getList("moderation_reports");
+    const item: Item = { id: randomUUID(), createdAt: new Date().toISOString(),
+      kind: String(req.body?.kind || "comment"), targetId: String(req.body?.targetId || "") || null,
+      reporterId: String(req.body?.reporterId || "") || null,
+      reason: reason.slice(0, 1000), status: "open" };
+    items.unshift(item);
+    await saveList("moderation_reports", items, "app");
+    res.status(201).json({ ok: true, reportId: item.id });
+  }));
+  router.post("/app/referral", wrap(async (req, res) => {
+    const code = String(req.body?.code || "").trim().toUpperCase();
+    if (!code) { res.status(400).json({ error: "code is needed" }); return; }
+    const items = await getList("referrals");
+    const item: Item = { id: randomUUID(), createdAt: new Date().toISOString(), code,
+      referrerUserId: String(req.body?.referrerUserId || "") || null,
+      referredUserId: String(req.body?.referredUserId || "") || null };
+    items.unshift(item);
+    await saveList("referrals", items, "app");
+    void fireWebhook("referral", { code });
+    res.status(201).json({ ok: true });
+  }));
 
   return router;
 }

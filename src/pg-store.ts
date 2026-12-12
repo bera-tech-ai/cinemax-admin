@@ -13,6 +13,7 @@ import {
   NotificationRecord,
   OverviewStats,
   PromoCode,
+  RecentEvent,
   Store,
   maskApiKey,
 } from "./store";
@@ -442,7 +443,7 @@ export class PgStore implements Store {
     ).catch(() => undefined);
   }
   async analytics(): Promise<AnalyticsSummary> {
-    const [watched, searches, counts] = await Promise.all([
+    const [watched, searches, counts, shared, retention] = await Promise.all([
       this.pool.query(
         `SELECT title_id, max(title_name) AS title_name, count(*) AS views
          FROM ${S}.analytics_events WHERE kind = 'watch' AND title_id IS NOT NULL
@@ -457,6 +458,15 @@ export class PgStore implements Store {
                count(*) FILTER (WHERE kind = 'open' AND created_at > now() - interval '7 days') AS opens7d,
                count(*) AS total
         FROM ${S}.analytics_events`),
+      this.pool.query(
+        `SELECT title_id, max(title_name) AS title_name, count(*) AS shares
+         FROM ${S}.analytics_events WHERE kind = 'share' AND title_id IS NOT NULL
+         GROUP BY title_id ORDER BY shares DESC LIMIT 20`),
+      this.pool.query(`
+        SELECT count(*) FILTER (WHERE last_seen_at > created_at + interval '1 day') AS d1,
+               count(*) FILTER (WHERE last_seen_at > created_at + interval '7 days') AS d7,
+               count(*) FILTER (WHERE last_seen_at > created_at + interval '30 days') AS d30
+        FROM ${S}.app_users`),
     ]);
     const c = counts.rows[0];
     return {
@@ -466,9 +476,31 @@ export class PgStore implements Store {
         views: Number(row.views),
       })),
       topSearches: searches.rows.map((row) => ({ query: String(row.query), searches: Number(row.searches) })),
+      topShared: shared.rows.map((row) => ({
+        titleId: String(row.title_id), titleName: String(row.title_name || row.title_id),
+        shares: Number(row.shares),
+      })),
+      retention: {
+        day1: Number(retention.rows[0].d1), day7: Number(retention.rows[0].d7),
+        day30: Number(retention.rows[0].d30),
+      },
       downloads: Number(c.downloads), shares: Number(c.shares),
       opens7d: Number(c.opens7d), totalEvents: Number(c.total),
     };
+  }
+  async recentEvents(minutes: number): Promise<RecentEvent[]> {
+    const r = await this.pool.query(
+      `SELECT kind, user_id, title_id, title_name, query, app_version, created_at
+       FROM ${S}.analytics_events WHERE created_at > now() - ($1 || ' minutes')::interval
+       ORDER BY created_at DESC LIMIT 200`, [String(minutes)]);
+    return r.rows.map((row) => ({
+      kind: String(row.kind), userId: row.user_id ? String(row.user_id) : null,
+      titleId: row.title_id ? String(row.title_id) : null,
+      titleName: row.title_name ? String(row.title_name) : null,
+      query: row.query ? String(row.query) : null,
+      appVersion: row.app_version ? String(row.app_version) : null,
+      createdAt: iso(row.created_at) || "",
+    }));
   }
   async recordCrash(appVersion: string | null, platform: string | null, message: string, stack: string | null): Promise<void> {
     await this.pool.query(
@@ -512,7 +544,9 @@ export class PgStore implements Store {
           (SELECT COALESCE(sum(amount), 0) FROM ${S}.app_payments WHERE status = 'success') AS revenue,
           (SELECT COALESCE(sum(amount), 0) FROM ${S}.app_payments WHERE status = 'success' AND created_at > now() - interval '30 days') AS revenue30d,
           (SELECT count(*) FROM ${S}.app_payments WHERE status = 'success') AS pay_ok,
-          (SELECT count(*) FROM ${S}.app_payments WHERE status = 'failed') AS pay_failed`),
+          (SELECT count(*) FROM ${S}.app_payments WHERE status = 'failed') AS pay_failed,
+          (SELECT count(*) FROM ${S}.app_users WHERE created_at > now() - interval '7 days') AS signups7d,
+          (SELECT count(*) FROM ${S}.app_users WHERE plan = 'premium' AND premium_until > now() AND premium_until < now() + interval '7 days') AS expiring7d`),
       this.pool.query(
         `SELECT app_version, count(*) AS users FROM ${S}.app_users
          WHERE app_version IS NOT NULL GROUP BY app_version ORDER BY users DESC`),
@@ -524,6 +558,7 @@ export class PgStore implements Store {
       revenueKes: Number(row.revenue), revenue30dKes: Number(row.revenue30d),
       paymentsSuccess: Number(row.pay_ok), paymentsFailed: Number(row.pay_failed),
       appVersions: versions.rows.map((v) => ({ version: String(v.app_version), users: Number(v.users) })),
+      signups7d: Number(row.signups7d), premiumExpiring7d: Number(row.expiring7d),
     };
   }
 

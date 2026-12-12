@@ -1,0 +1,159 @@
+"use strict";
+// Settings-in-dashboard, devices mapping, and the added sections.
+// Memory mode; a fake OneSignal key is saved via Settings but no real
+// OneSignal call is asserted beyond honest configured/error handling.
+process.env.ADMIN_EMAIL = "owner@test.local";
+process.env.ADMIN_PASSWORD = "test-password-123";
+process.env.SESSION_SECRET = "test-session-secret-for-settings";
+delete process.env.DATABASE_URL;
+delete process.env.ONESIGNAL_REST_API_KEY;
+
+const { test, before, after } = require("node:test");
+const assert = require("node:assert");
+const { app, ensureReady } = require("../dist/server");
+const { encryptSetting, decryptSetting } = require("../dist/settings");
+const { mapPlayer } = require("../dist/onesignal");
+
+let server, base, cookie = "";
+async function call(path, options = {}, useCookie = true) {
+  const res = await fetch(base + "/api" + path, {
+    method: options.method || "GET",
+    headers: { "Content-Type": "application/json",
+      ...(useCookie && cookie ? { Cookie: cookie } : {}) },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  const sc = res.headers.get("set-cookie");
+  if (sc && sc.includes("cinemax_admin_session=")) cookie = sc.split(";")[0];
+  return { status: res.status, data };
+}
+
+before(async () => {
+  await ensureReady();
+  server = app.listen(0, "127.0.0.1");
+  await new Promise((r) => server.once("listening", r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  await call("/auth/login", { method: "POST",
+    body: { email: "owner@test.local", password: "test-password-123" } }, false);
+});
+after(() => server.close());
+
+test("setting encryption round-trips and ciphertext hides the value", () => {
+  const cipher = encryptSetting("super-secret-key-1234");
+  assert.ok(!cipher.includes("super-secret"));
+  assert.equal(decryptSetting(cipher), "super-secret-key-1234");
+  assert.equal(decryptSetting("garbage"), null);
+});
+
+test("settings list is masked; saving OneSignal key flips configured state", async () => {
+  const before_ = await call("/settings");
+  const os = before_.data.settings.find((s) => s.key === "ONESIGNAL_REST_API_KEY");
+  assert.equal(os.set, false);
+  assert.equal(os.value, null);
+
+  const save = await call("/settings/ONESIGNAL_REST_API_KEY", {
+    method: "PUT", body: { value: "fake-rest-key-abcd" } });
+  assert.equal(save.status, 200);
+  assert.equal(save.data.setting.set, true);
+  assert.equal(save.data.setting.source, "dashboard");
+  assert.equal(save.data.setting.masked, "••••abcd");
+  assert.equal(save.data.setting.value, null); // never returned in full
+
+  const status = await call("/auth/status", {}, false);
+  assert.equal(status.data.onesignalConfigured, true);
+
+  const list = await call("/settings");
+  assert.ok(!JSON.stringify(list.data).includes("fake-rest-key"));
+
+  const unknown = await call("/settings/NOPE", { method: "PUT", body: { value: "x" } });
+  assert.equal(unknown.status, 400);
+
+  // Clear reverts to env fallback (unset here).
+  await call("/settings/ONESIGNAL_REST_API_KEY", { method: "PUT", body: { value: "" } });
+  const after_ = await call("/settings");
+  assert.equal(after_.data.settings.find((s) => s.key === "ONESIGNAL_REST_API_KEY").set, false);
+});
+
+test("devices endpoint is honest before a key exists", async () => {
+  const r = await call("/devices");
+  assert.equal(r.status, 200);
+  assert.equal(r.data.configured, false);
+  assert.match(r.data.error, /Settings/);
+  assert.deepEqual(r.data.devices, []);
+});
+
+test("mapPlayer maps a subscribed Galaxy A06 and a never-subscribed device", () => {
+  const sub = mapPlayer({ id: "1", device_model: "SM-A065F", device_type: 1,
+    device_os: "16", game_version: "1.3.21", country: "KE",
+    notification_types: 1, session_count: 9, last_active: 1765530000, created_at: 1765270000 });
+  assert.equal(sub.platform, "Android");
+  assert.equal(sub.subscribed, true);
+  assert.equal(sub.country, "KE");
+  assert.equal(sub.appVersion, "1.3.21");
+  const never = mapPlayer({ id: "2", device_model: "SM-A065F", device_type: 1,
+    country: "TZ", notification_types: -2 });
+  assert.equal(never.subscribed, false);
+});
+
+test("collections, flags, automation, support, moderation, changelog, faq", async () => {
+  const col = await call("/collections", { method: "POST",
+    body: { name: "Weekend picks", titleIds: "a1, b2" } });
+  assert.equal(col.status, 200);
+  assert.deepEqual(col.data.collection.titleIds, ["a1", "b2"]);
+
+  const flag = await call("/experiments", { method: "POST",
+    body: { key: "new_home", enabled: true, rolloutPercent: 10 } });
+  assert.equal(flag.data.flags[0].rolloutPercent, 10);
+
+  const pub = await call("/app/config", {}, false);
+  assert.equal(pub.data.collections.length, 1);
+  assert.equal(pub.data.featureFlags.new_home.rolloutPercent, 10);
+
+  const rule = await call("/automation", { method: "POST", body: { kind: "winback" } });
+  const run = await call(`/automation/${rule.data.rule.id}/run`, { method: "POST" });
+  assert.equal(run.data.ok, true);
+  const notifs = await call("/notifications");
+  assert.ok(notifs.data.history.some((n) => n.id === run.data.draftId && n.status === "draft"));
+
+  const ticket = await call("/app/support", { method: "POST",
+    body: { email: "fan@test.local", message: "Sports not playing" } }, false);
+  assert.equal(ticket.status, 201);
+  const inbox = await call("/support");
+  assert.equal(inbox.data.tickets.length, 1);
+  const reply = await call(`/support/${ticket.data.ticketId}/reply`, {
+    method: "POST", body: { reply: "Fixed in 1.3.21, please update" } });
+  assert.equal(reply.data.ticket.status, "answered");
+
+  await call("/support/faq", { method: "POST",
+    body: { question: "How to download?", answer: "Tap Download on the movie page." } });
+  const pub2 = await call("/app/config", {}, false);
+  assert.equal(pub2.data.faq.length, 1);
+
+  const report = await call("/app/report", { method: "POST",
+    body: { kind: "comment", reason: "spam" } }, false);
+  assert.equal(report.status, 201);
+  await call("/moderation/blocked-words", { method: "POST", body: { words: "spam, scam" } });
+  const mod = await call("/moderation");
+  assert.deepEqual(mod.data.blockedWords, ["spam", "scam"]);
+  assert.equal(mod.data.reports.length, 1);
+
+  await call("/developer/changelog", { method: "POST",
+    body: { version: "1.3.21", notes: "Genre grid + offline subtitles" } });
+  const dev = await call("/developer");
+  assert.equal(dev.data.changelog[0].version, "1.3.21");
+
+  const ref = await call("/app/referral", { method: "POST", body: { code: "LAUNCH50" } }, false);
+  assert.equal(ref.status, 201);
+  const growth = await call("/growth");
+  assert.equal(growth.data.referrals.length, 1);
+});
+
+test("live and fraud sections respond with real empty states", async () => {
+  const live = await call("/live");
+  assert.equal(live.status, 200);
+  assert.equal(live.data.windowMinutes, 15);
+  const fraud = await call("/fraud");
+  assert.equal(fraud.status, 200);
+  assert.ok(Array.isArray(fraud.data.bannedUsers));
+});

@@ -12,6 +12,7 @@ import {
   NotificationRecord,
   OverviewStats,
   PromoCode,
+  RecentEvent,
   Store,
   isPremiumActive,
 } from "./store";
@@ -238,11 +239,31 @@ export class MemoryStore implements Store {
       mostWatched: [...watched.values()].sort((a, b) => b.views - a.views).slice(0, 20),
       topSearches: [...searches.entries()].map(([query, count]) => ({ query, searches: count }))
         .sort((a, b) => b.searches - a.searches).slice(0, 20),
+      topShared: (() => {
+        const m = new Map<string, { titleId: string; titleName: string; shares: number }>();
+        for (const e of this.events) if (e.kind === "share" && e.titleId) {
+          const r = m.get(e.titleId) || { titleId: e.titleId, titleName: e.titleName || e.titleId, shares: 0 };
+          r.shares += 1; m.set(e.titleId, r);
+        }
+        return [...m.values()].sort((a, b) => b.shares - a.shares).slice(0, 20);
+      })(),
+      retention: {
+        day1: this.users.filter((u) => u.lastSeenAt && Date.now() - new Date(u.createdAt).getTime() > 864e5 && new Date(u.lastSeenAt).getTime() - new Date(u.createdAt).getTime() > 864e5).length,
+        day7: this.users.filter((u) => u.lastSeenAt && new Date(u.lastSeenAt).getTime() - new Date(u.createdAt).getTime() > 7 * 864e5).length,
+        day30: this.users.filter((u) => u.lastSeenAt && new Date(u.lastSeenAt).getTime() - new Date(u.createdAt).getTime() > 30 * 864e5).length,
+      },
       downloads: this.events.filter((e) => e.kind === "download").length,
       shares: this.events.filter((e) => e.kind === "share").length,
       opens7d: this.events.filter((e) => e.kind === "open" && e.createdAt > weekAgo).length,
       totalEvents: this.events.length,
     };
+  }
+  async recentEvents(minutes: number): Promise<RecentEvent[]> {
+    const since = Date.now() - minutes * 60000;
+    return this.events.filter((e) => e.createdAt > since)
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 200)
+      .map((e) => ({ kind: e.kind, userId: e.userId, titleId: e.titleId, titleName: e.titleName,
+        query: e.query, appVersion: e.appVersion, createdAt: new Date(e.createdAt).toISOString() }));
   }
   async recordCrash(appVersion: string | null, platform: string | null, message: string, stack: string | null): Promise<void> {
     this.crashes.push({
@@ -280,6 +301,9 @@ export class MemoryStore implements Store {
       paymentsFailed: this.payments.filter((p) => p.status === "failed").length,
       appVersions: [...versions.entries()].map(([version, users]) => ({ version, users }))
         .sort((a, b) => b.users - a.users),
+      signups7d: this.users.filter((u) => new Date(u.createdAt).getTime() > weekAgo).length,
+      premiumExpiring7d: this.users.filter((u) => isPremiumActive(u) && u.premiumUntil &&
+        new Date(u.premiumUntil).getTime() < Date.now() + 7 * 864e5).length,
     };
   }
 

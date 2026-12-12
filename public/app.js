@@ -4,6 +4,8 @@
 
 const SECTIONS = [
   ["overview", "Overview"],
+  ["devices", "Devices"],
+  ["live", "Live now"],
   ["users", "Users"],
   ["money", "Money"],
   ["notifications", "Notifications"],
@@ -12,8 +14,15 @@ const SECTIONS = [
   ["health", "Health"],
   ["analytics", "Analytics"],
   ["growth", "Growth"],
+  ["moderation", "Moderation"],
+  ["automation", "Automation"],
+  ["experiments", "Experiments"],
+  ["support", "Support"],
+  ["fraud", "Fraud"],
   ["api-customers", "API customers"],
+  ["developer", "Developer"],
   ["system", "System"],
+  ["settings", "Settings"],
 ];
 
 let me = null;
@@ -146,7 +155,7 @@ const RENDER = {
     const s = d.stats;
     const subs = d.subscribers.configured
       ? statCard("Push subscribers", d.subscribers.messageablePlayers, `${d.subscribers.players} devices registered in OneSignal`)
-      : statCard("Push subscribers", "—", "Add ONESIGNAL_REST_API_KEY to see the real OneSignal count here");
+      : statCard("Push subscribers", "—", "Paste the OneSignal key in Settings to see the real count");
     main.innerHTML = `
       <h1>Overview</h1>
       <p class="sub">Live app version: <strong>${esc(d.liveAppVersion || "unknown")}</strong> (from the update manifest).
@@ -158,6 +167,8 @@ const RENDER = {
         ${statCard("Revenue (all time)", kes(s.revenueKes), `${kes(s.revenue30dKes)} in the last 30 days`)}
         ${subs}
         ${statCard("Payments", `${s.paymentsSuccess} ok · ${s.paymentsFailed} failed`)}
+        ${statCard("New signups (7 days)", s.signups7d ?? 0)}
+        ${statCard("Premium expiring (7 days)", s.premiumExpiring7d ?? 0)}
       </div>
       ${d.accountsLaunched ? "" : emptyState("No users yet", "Cinemax accounts launch with the next app update. The accounts, premium and payments tables already exist — real numbers will appear here from the first signup. Nothing on this page is estimated.")}
       <h2>App versions in use</h2>
@@ -228,7 +239,7 @@ const RENDER = {
     const t = d.totals;
     main.innerHTML = `
       <h1>Money</h1>
-      <p class="sub">M-Pesa premium payments from the app.${d.payheroConfigured ? "" : " PayHero env vars are not set yet, so no M-Pesa prompt can be sent — records will still appear here once accounts launch."}</p>
+      <p class="sub">M-Pesa premium payments from the app.${d.payheroConfigured ? "" : " PayHero is not set yet (add it in Settings), so no M-Pesa prompt can be sent — records will still appear here once accounts launch."}</p>
       <div class="cards">
         ${statCard("Revenue", kes(t.revenueKes))}
         ${statCard("Successful", t.success)}
@@ -236,6 +247,11 @@ const RENDER = {
         ${statCard("Pending", t.pending)}
         ${statCard("Refunded", t.refunded)}
       </div>
+      ${d.revenueByPlan?.length ? `<h2>Revenue by plan</h2><div class="cards">${d.revenueByPlan.map((r) => statCard(r.plan, kes(r.revenueKes))).join("")}</div>` : ""}
+      ${d.premiumExpiring?.length ? `<h2>Premium expiring within 7 days</h2><div class="panel table-wrap"><table>
+        <tr><th>User</th><th>Expires</th></tr>
+        ${d.premiumExpiring.map((u) => `<tr><td>${esc(u.email)}</td><td>${esc(fmtDate(u.premiumUntil))}</td></tr>`).join("")}
+      </table></div>` : ""}
       ${d.payments.length ? `<div class="panel table-wrap"><table>
         <tr><th>When</th><th>User</th><th>Amount</th><th>Phone</th><th>Status</th><th></th></tr>
         ${d.payments.map((p) => `<tr>
@@ -261,7 +277,7 @@ const RENDER = {
       <p class="sub">Push via OneSignal (app ${esc(d.onesignalAppId)}).
       ${d.onesignalConfigured
         ? `Subscribers: <strong>${d.subscribers.configured ? d.subscribers.messageablePlayers : "—"}</strong> messageable devices.`
-        : `<strong>ONESIGNAL_REST_API_KEY is not set</strong> — you can compose and save drafts, but sending stays off until you add the key in Vercel env.`}</p>
+        : `<strong>ONESIGNAL_REST_API_KEY is not set</strong> — you can compose and save drafts, but sending stays off until you paste the key in Settings (no redeploy).`}</p>
       <div class="panel">
         <h2 style="margin-top:0">Compose</h2>
         <label>Title<input id="n-title" maxlength="80" placeholder="New drama just dropped"></label>
@@ -322,7 +338,7 @@ const RENDER = {
 
   async content(main) {
     const d = await api("/content");
-    const kindLabel = { feature: "Featured", pin_drama: "Pinned drama", hide: "Hidden" };
+    const kindLabel = { feature: "Featured", pin_drama: "Pinned drama", hide: "Hidden", kids_hide: "Hidden from Kids", age_gate: "Age-gated" };
     main.innerHTML = `
       <h1>Content</h1>
       <p class="sub">${esc(d.dramaCatalogue.note)}</p>
@@ -333,6 +349,8 @@ const RENDER = {
             <option value="feature">Feature title</option>
             <option value="pin_drama">Pin drama</option>
             <option value="hide">Hide title</option>
+            <option value="kids_hide">Hide from Kids</option>
+            <option value="age_gate">Age-gate title</option>
           </select>
           <input class="grow" id="c-title-id" placeholder="Title ID (from the catalogue)">
           <input class="grow" id="c-title-name" placeholder="Title name (for your reference)">
@@ -349,6 +367,54 @@ const RENDER = {
         </tr>`).join("")}
       </table></div>`
       : emptyState("No content controls yet", "Feature a title, pin a drama, or hide a title. Controls are stored now and the app obeys them once the update that reads this config ships.")}`;
+    const colBox = document.createElement("div");
+    colBox.innerHTML = `<h2>Collections & scheduling</h2>
+      <div class="panel">
+        <div class="row">
+          <input class="grow" id="col-name" placeholder="Collection e.g. Weekend picks">
+          <input class="grow" id="col-titles" placeholder="Title IDs, comma-separated">
+        </div>
+        <div class="row" style="margin-top:10px">
+          <label>Starts<input type="datetime-local" id="col-start"></label>
+          <label>Ends<input type="datetime-local" id="col-end"></label>
+          <button class="btn" id="col-add">Create collection</button>
+        </div>
+        <p class="sub">Published to the app via /api/app/config inside its schedule window.</p>
+      </div><div id="col-list"></div>`;
+    main.appendChild(colBox);
+    const loadCollections = async () => {
+      const cd = await api("/collections");
+      const box = $("#col-list");
+      box.innerHTML = cd.collections.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Collection</th><th>Titles</th><th>Schedule</th><th>Status</th><th></th></tr>
+        ${cd.collections.map((c) => `<tr><td><strong>${esc(c.name)}</strong></td>
+          <td>${(c.titleIds || []).length}</td>
+          <td>${esc(fmtDate(c.startsAt))} → ${esc(fmtDate(c.endsAt))}</td>
+          <td><span class="badge ${c.active ? "ok" : "draft"}">${c.active ? "on" : "off"}</span></td>
+          <td><div class="actions">
+            <button class="btn-ghost btn-small" data-col-toggle="${c.id}" data-active="${c.active}">${c.active ? "Turn off" : "Turn on"}</button>
+            <button class="btn-danger btn-small" data-col-del="${c.id}">Delete</button>
+          </div></td></tr>`).join("")}
+      </table></div>` : emptyState("No collections yet", "Curate one above — Weekend picks, Kenyan favourites, a Friday banner that expires Sunday.");
+      box.querySelectorAll("[data-col-toggle]").forEach((b) => b.addEventListener("click", async () => {
+        await api(`/collections/${b.dataset.colToggle}/active`, { method: "POST", body: { active: b.dataset.active !== "true" } });
+        loadCollections();
+      }));
+      box.querySelectorAll("[data-col-del]").forEach((b) => b.addEventListener("click", async () => {
+        await api(`/collections/${b.dataset.colDel}`, { method: "DELETE" }); loadCollections();
+      }));
+    };
+    $("#col-add").addEventListener("click", async () => {
+      try {
+        await api("/collections", { method: "POST", body: {
+          name: $("#col-name").value, titleIds: $("#col-titles").value,
+          startsAt: $("#col-start").value ? new Date($("#col-start").value).toISOString() : "",
+          endsAt: $("#col-end").value ? new Date($("#col-end").value).toISOString() : "",
+        }});
+        toast("Collection created"); loadCollections();
+      } catch (err) { toast(err.message); }
+    });
+    loadCollections().catch(() => {});
     $("#c-add").addEventListener("click", async () => {
       try {
         await api("/content", {
@@ -440,11 +506,16 @@ const RENDER = {
         ${statCard("Downloads", s.downloads)}
         ${statCard("Shares", s.shares)}
         ${statCard("Active users (7 days)", d.activeUsers7d, d.totalUsers ? `of ${d.totalUsers} accounts` : "Accounts not launched yet")}
+        ${statCard("Retention 1d / 7d / 30d", `${s.retention?.day1 ?? 0} / ${s.retention?.day7 ?? 0} / ${s.retention?.day30 ?? 0}`, "Users still active after joining")}
       </div>
       ${d.retentionNote ? emptyState("No analytics yet", d.retentionNote) : `
       <h2>Most watched</h2>
       <div class="panel table-wrap"><table><tr><th>Title</th><th>Views</th></tr>
         ${s.mostWatched.map((w) => `<tr><td>${esc(w.titleName)}</td><td>${w.views}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No watches recorded yet</td></tr>'}
+      </table></div>
+      <h2>Most shared to WhatsApp</h2>
+      <div class="panel table-wrap"><table><tr><th>Title</th><th>Shares</th></tr>
+        ${(s.topShared || []).map((w) => `<tr><td>${esc(w.titleName)}</td><td>${w.shares}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No shares recorded yet</td></tr>'}
       </table></div>
       <h2>Top searches</h2>
       <div class="panel table-wrap"><table><tr><th>Search</th><th>Count</th></tr>
@@ -471,6 +542,17 @@ const RENDER = {
           <button class="btn" id="g-add">Create</button>
         </div>
       </div>
+      ${d.topShared?.length ? `<h2>Most shared titles</h2><div class="panel table-wrap"><table>
+        <tr><th>Title</th><th>Shares</th></tr>
+        ${d.topShared.map((w) => `<tr><td>${esc(w.titleName)}</td><td>${w.shares}</td></tr>`).join("")}
+      </table></div>` : ""}
+      <h2>Referrals</h2>
+      ${d.referrals?.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Code</th><th>Referrer</th><th>Referred</th><th>When</th></tr>
+        ${d.referrals.map((r) => `<tr><td class="mono">${esc(r.code)}</td><td>${esc(r.referrerUserId || "—")}</td>
+          <td>${esc(r.referredUserId || "—")}</td><td>${esc(fmtDate(r.createdAt))}</td></tr>`).join("")}
+      </table></div>` : emptyState("No referrals yet", "Referral signups appear here once accounts launch (POST /api/app/referral is ready).")}
+      <h2>Promo codes</h2>
       ${d.promos.length ? `<div class="panel table-wrap"><table>
         <tr><th>Code</th><th>Discount</th><th>Uses</th><th>Status</th><th></th></tr>
         ${d.promos.map((p) => `<tr>
@@ -612,6 +694,323 @@ const RENDER = {
         toast("Admin added"); go("system");
       } catch (err) { toast(err.message); }
     });
+  },
+  async devices(main) {
+    const d = await api("/devices");
+    if (!d.configured) {
+      main.innerHTML = `<h1>Connected devices</h1>
+        <p class="sub">Every phone with Cinemax installed and registered for notifications, live from OneSignal.</p>
+        ${emptyState("OneSignal key not set yet", "Open Settings, paste your OneSignal REST API key and save. Your connected phones will list here immediately — model, country, subscribed state and last active. No redeploy needed.")}
+        <div class="row"><button class="btn" id="d-settings">Open Settings</button></div>`;
+      $("#d-settings").addEventListener("click", () => go("settings"));
+      return;
+    }
+    const ago = (iso) => {
+      if (!iso) return "—";
+      const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+      if (mins < 1) return "just now";
+      if (mins < 60) return mins + " min ago";
+      if (mins < 1440) return Math.floor(mins / 60) + " h ago";
+      return Math.floor(mins / 1440) + " d ago";
+    };
+    main.innerHTML = `
+      <h1>Connected devices</h1>
+      <p class="sub">Live from OneSignal (app <span class="mono">${esc(d.onesignalAppId)}</span>). This is every registered phone — the closest true count of your users until accounts launch.</p>
+      ${d.error ? emptyState("Could not load devices", d.error) : ""}
+      <div class="cards">
+        ${statCard("Connected phones", d.total)}
+        ${statCard("Subscribed to push", d.subscribed)}
+        ${statCard("Never subscribed", d.neverSubscribed, "Installed but notifications not allowed")}
+        ${statCard("Countries", d.byCountry.length, d.byCountry.map((c) => `${c.country} ${c.devices}`).join(" · "))}
+      </div>
+      <div class="row"><button class="btn-ghost" id="d-refresh">Refresh</button></div>
+      ${d.devices.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Phone</th><th>Country</th><th>Push</th><th>App</th><th>Last active</th><th>Sessions</th></tr>
+        ${d.devices.map((x) => `<tr>
+          <td><strong>${esc(x.model)}</strong><br><span class="muted">${esc(x.platform)}${x.osVersion ? " " + esc(x.osVersion) : ""}</span></td>
+          <td>${esc(x.country || "—")}</td>
+          <td><span class="badge ${x.subscribed ? "ok" : "draft"}">${x.subscribed ? "subscribed" : "not subscribed"}</span></td>
+          <td>${esc(x.appVersion || "—")}</td>
+          <td>${esc(ago(x.lastActiveAt))}<br><span class="muted">${esc(fmtDate(x.lastActiveAt))}</span></td>
+          <td>${x.sessionCount}</td>
+        </tr>`).join("")}
+      </table></div>
+      <h2>Devices & regions</h2>
+      <div class="cards">
+        ${statCard("By country", d.byCountry.map((c) => `${c.country}: ${c.devices}`).join(" · ") || "—")}
+        ${statCard("By phone model", d.byModel.map((c) => `${c.model}: ${c.devices}`).join(" · ") || "—")}
+        ${statCard("By platform", d.byPlatform.map((c) => `${c.platform}: ${c.devices}`).join(" · ") || "—")}
+        ${statCard("By app version", d.byAppVersion.map((c) => `${c.version}: ${c.devices}`).join(" · ") || "—")}
+      </div>`
+      : emptyState("No devices registered yet", "Phones appear here once the app is opened with notifications allowed.")}`;
+    $("#d-refresh").addEventListener("click", () => go("devices"));
+  },
+
+  async live(main) {
+    const d = await api("/live");
+    main.innerHTML = `
+      <h1>Live now</h1>
+      <p class="sub">Last ${d.windowMinutes} minutes.</p>
+      <div class="cards">
+        ${statCard("Watching now", d.watchingNow.reduce((s, w) => s + w.viewers, 0))}
+        ${statCard("Active devices", d.activeDevices.length, d.devicesConfigured ? "OneSignal last-active" : "Set OneSignal key in Settings")}
+        ${statCard("Events", d.recentEvents.length)}
+      </div>
+      ${d.note ? emptyState("Nothing live yet", d.note) : ""}
+      ${d.watchingNow.length ? `<h2>Watching</h2><div class="panel table-wrap"><table>
+        <tr><th>Title</th><th>Viewers</th></tr>
+        ${d.watchingNow.map((w) => `<tr><td>${esc(w.titleName)}</td><td>${w.viewers}</td></tr>`).join("")}
+      </table></div>` : ""}
+      ${d.activeDevices.length ? `<h2>Active devices</h2><div class="panel table-wrap"><table>
+        <tr><th>Phone</th><th>Country</th><th>Last active</th></tr>
+        ${d.activeDevices.map((x) => `<tr><td>${esc(x.model)}</td><td>${esc(x.country || "—")}</td><td>${esc(fmtDate(x.lastActiveAt))}</td></tr>`).join("")}
+      </table></div>` : ""}
+      <div class="row" style="margin-top:16px"><button class="btn-ghost" id="l-refresh">Refresh</button></div>`;
+    $("#l-refresh").addEventListener("click", () => go("live"));
+  },
+
+  async moderation(main) {
+    const d = await api("/moderation");
+    main.innerHTML = `
+      <h1>Moderation</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <h2>Reported content</h2>
+      ${d.reports.length ? `<div class="panel table-wrap"><table>
+        <tr><th>When</th><th>Kind</th><th>Reason</th><th>Status</th><th></th></tr>
+        ${d.reports.map((r) => `<tr><td>${esc(fmtDate(r.createdAt))}</td><td>${esc(r.kind)}</td>
+          <td>${esc(r.reason)}</td><td><span class="badge">${esc(r.status)}</span></td>
+          <td>${r.status === "open" ? `<button class="btn btn-small" data-resolve="${r.id}">Resolve</button>` : ""}</td></tr>`).join("")}
+      </table></div>` : emptyState("No reports", "User reports land here once comments launch.")}
+      <h2>Blocked words</h2>
+      <div class="panel">
+        <label>One per line or comma-separated<textarea id="mod-words" placeholder="word1, word2">${esc(d.blockedWords.join(", "))}</textarea></label>
+        <div class="row" style="margin-top:12px"><button class="btn" id="mod-save">Save blocked words</button></div>
+      </div>`;
+    $("#mod-save").addEventListener("click", async () => {
+      await api("/moderation/blocked-words", { method: "POST", body: { words: $("#mod-words").value } });
+      toast("Blocked words saved"); go("moderation");
+    });
+    main.querySelectorAll("[data-resolve]").forEach((b) => b.addEventListener("click", async () => {
+      await api(`/moderation/${b.dataset.resolve}/resolve`, { method: "POST", body: { status: "resolved" } });
+      go("moderation");
+    }));
+  },
+
+  async automation(main) {
+    const d = await api("/automation");
+    main.innerHTML = `
+      <h1>Automation</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <div class="cards">
+        ${statCard("Premium expiring (7 days)", d.signals.premiumExpiring7d)}
+        ${statCard("Inactive 7+ days", d.signals.inactive7d)}
+        ${statCard("Total accounts", d.signals.totalUsers)}
+      </div>
+      <div class="panel">
+        <h2 style="margin-top:0">New rule</h2>
+        <div class="row">
+          <select id="a-kind" class="grow">
+            ${Object.entries(d.kinds).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}
+          </select>
+          <button class="btn" id="a-add">Add rule</button>
+        </div>
+      </div>
+      ${d.rules.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Rule</th><th>Status</th><th>Runs</th><th>Last run</th><th></th></tr>
+        ${d.rules.map((r) => `<tr><td><strong>${esc(r.label)}</strong></td>
+          <td><span class="badge ${r.active ? "ok" : "draft"}">${r.active ? "on" : "off"}</span></td>
+          <td>${r.runs || 0}</td><td>${esc(fmtDate(r.lastRunAt))}</td>
+          <td><div class="actions">
+            <button class="btn btn-small" data-run="${r.id}">Run → draft</button>
+            <button class="btn-ghost btn-small" data-toggle="${r.id}" data-active="${r.active}">${r.active ? "Turn off" : "Turn on"}</button>
+          </div></td></tr>`).join("")}
+      </table></div>` : emptyState("No automation rules yet", "Add one above — new episode, win-back, premium expiry or continue-watching.")}`;
+    $("#a-add").addEventListener("click", async () => {
+      await api("/automation", { method: "POST", body: { kind: $("#a-kind").value } });
+      toast("Rule added"); go("automation");
+    });
+    main.querySelectorAll("[data-run]").forEach((b) => b.addEventListener("click", async () => {
+      const r = await api(`/automation/${b.dataset.run}/run`, { method: "POST" });
+      toast(r.note); go("notifications");
+    }));
+    main.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", async () => {
+      await api(`/automation/${b.dataset.toggle}/active`, { method: "POST", body: { active: b.dataset.active !== "true" } });
+      go("automation");
+    }));
+  },
+
+  async experiments(main) {
+    const d = await api("/experiments");
+    main.innerHTML = `
+      <h1>Experiments & feature flags</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <div class="panel">
+        <h2 style="margin-top:0">Set a flag</h2>
+        <div class="row">
+          <input class="grow" id="f-key" placeholder="flag_key e.g. new_home">
+          <input id="f-rollout" type="number" min="0" max="100" value="100" style="width:110px" title="Rollout %">
+          <label class="switch"><input type="checkbox" id="f-enabled" checked> Enabled</label>
+          <button class="btn" id="f-save">Save flag</button>
+        </div>
+        <label style="margin-top:10px">Description<input id="f-desc" placeholder="What this flag controls"></label>
+      </div>
+      ${d.flags.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Flag</th><th>State</th><th>Rollout</th><th></th></tr>
+        ${d.flags.map((f) => `<tr><td><strong class="mono">${esc(f.key)}</strong><br><span class="muted">${esc(f.description || "")}</span></td>
+          <td><span class="badge ${f.enabled ? "ok" : "draft"}">${f.enabled ? "enabled" : "disabled"}</span></td>
+          <td>${f.rolloutPercent}%</td>
+          <td><button class="btn-danger btn-small" data-del="${f.id}">Delete</button></td></tr>`).join("")}
+      </table></div>` : emptyState("No flags yet", "Create one above to A/B test or stage a feature to part of your users.")}`;
+    $("#f-save").addEventListener("click", async () => {
+      try {
+        await api("/experiments", { method: "POST", body: {
+          key: $("#f-key").value, description: $("#f-desc").value,
+          enabled: $("#f-enabled").checked, rolloutPercent: Number($("#f-rollout").value),
+        }});
+        toast("Flag saved"); go("experiments");
+      } catch (err) { toast(err.message); }
+    });
+    main.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+      await api(`/experiments/${b.dataset.del}`, { method: "DELETE" }); go("experiments");
+    }));
+  },
+
+  async support(main) {
+    const d = await api("/support");
+    main.innerHTML = `
+      <h1>Support</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <h2>Inbox</h2>
+      ${d.tickets.length ? d.tickets.map((t) => `<div class="panel">
+        <strong>${esc(t.email || "App user")}</strong> <span class="badge">${esc(t.status)}</span>
+        <span class="muted">${esc(fmtDate(t.createdAt))}</span>
+        <p>${esc(t.message)}</p>
+        ${t.reply ? `<p class="muted">Your reply: ${esc(t.reply)}</p>` : ""}
+        <div class="row"><input class="grow" id="reply-${t.id}" placeholder="Reply…">
+        <button class="btn btn-small" data-reply="${t.id}">Send reply</button></div>
+      </div>`).join("") : emptyState("No support messages yet", "In-app help messages land here once the app help screen ships.")}
+      <h2>FAQ editor</h2>
+      <div class="panel">
+        <label>Question<input id="faq-q" placeholder="How do I download a movie?"></label>
+        <label>Answer<textarea id="faq-a" placeholder="Open the movie, tap Download…"></textarea></label>
+        <div class="row" style="margin-top:12px"><button class="btn" id="faq-add">Add FAQ</button></div>
+      </div>
+      ${d.faq.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Question</th><th>Answer</th><th></th></tr>
+        ${d.faq.map((f) => `<tr><td><strong>${esc(f.question)}</strong></td><td>${esc(f.answer)}</td>
+          <td><button class="btn-danger btn-small" data-faq-del="${f.id}">Delete</button></td></tr>`).join("")}
+      </table></div>` : ""}`;
+    $("#faq-add").addEventListener("click", async () => {
+      try {
+        await api("/support/faq", { method: "POST", body: { question: $("#faq-q").value, answer: $("#faq-a").value } });
+        toast("FAQ published to the app config"); go("support");
+      } catch (err) { toast(err.message); }
+    });
+    main.querySelectorAll("[data-reply]").forEach((b) => b.addEventListener("click", async () => {
+      await api(`/support/${b.dataset.reply}/reply`, { method: "POST",
+        body: { reply: document.querySelector(`#reply-${b.dataset.reply}`).value, status: "answered" } });
+      toast("Reply saved"); go("support");
+    }));
+    main.querySelectorAll("[data-faq-del]").forEach((b) => b.addEventListener("click", async () => {
+      await api(`/support/faq/${b.dataset.faqDel}`, { method: "DELETE" }); go("support");
+    }));
+  },
+
+  async fraud(main) {
+    const d = await api("/fraud");
+    main.innerHTML = `
+      <h1>Fraud & abuse</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <div class="cards">
+        ${statCard("Banned users", d.bannedUsers.length)}
+        ${statCard("Repeat-payment phones", d.repeatPhones.length)}
+        ${statCard("Repeated failures", d.failedPhones.length)}
+        ${statCard("Refunded payments", d.refunded.length)}
+      </div>
+      ${d.bannedUsers.length ? `<h2>Banned</h2><div class="panel table-wrap"><table>
+        <tr><th>User</th><th>Plan</th><th>Joined</th></tr>
+        ${d.bannedUsers.map((u) => `<tr><td>${esc(u.email)}</td><td>${esc(u.plan)}</td><td>${esc(fmtDate(u.createdAt))}</td></tr>`).join("")}
+      </table></div>` : ""}
+      ${d.repeatPhones.length ? `<h2>Phones with 3+ payments</h2><div class="panel table-wrap"><table>
+        <tr><th>Phone</th><th>Payments</th></tr>
+        ${d.repeatPhones.map((p) => `<tr><td>${esc(p.phone)}</td><td>${p.payments}</td></tr>`).join("")}
+      </table></div>` : ""}
+      ${d.failedPhones.length ? `<h2>Phones with repeated failed payments</h2><div class="panel table-wrap"><table>
+        <tr><th>Phone</th><th>Failures</th></tr>
+        ${d.failedPhones.map((p) => `<tr><td>${esc(p.phone)}</td><td>${p.failures}</td></tr>`).join("")}
+      </table></div>` : ""}`;
+  },
+
+  async developer(main) {
+    const d = await api("/developer");
+    main.innerHTML = `
+      <h1>Developer</h1>
+      <p class="sub">${esc(d.note)}</p>
+      <div class="cards">${statCard("Webhook", d.webhookSet ? "Set" : "Not set", "Set WEBHOOK_URL in Settings")}</div>
+      <div class="row"><button class="btn-ghost" id="wh-test">Send test webhook</button></div>
+      <h2>Changelog</h2>
+      <div class="panel">
+        <div class="row">
+          <input id="cl-version" placeholder="Version e.g. 1.3.22" style="width:180px">
+          <input class="grow" id="cl-notes" placeholder="What's new…">
+          <button class="btn" id="cl-add">Publish</button>
+        </div>
+      </div>
+      ${d.changelog.length ? `<div class="panel table-wrap"><table>
+        <tr><th>Version</th><th>Notes</th><th>When</th></tr>
+        ${d.changelog.map((c) => `<tr><td><strong>${esc(c.version)}</strong></td><td>${esc(c.notes)}</td><td>${esc(fmtDate(c.createdAt))}</td></tr>`).join("")}
+      </table></div>` : emptyState("No changelog entries yet", "Publish one above; the app reads it from /api/app/config.")}`;
+    $("#cl-add").addEventListener("click", async () => {
+      try {
+        await api("/developer/changelog", { method: "POST",
+          body: { version: $("#cl-version").value, notes: $("#cl-notes").value } });
+        toast("Changelog published"); go("developer");
+      } catch (err) { toast(err.message); }
+    });
+    $("#wh-test").addEventListener("click", async () => {
+      try {
+        const r = await api("/developer/webhook-test", { method: "POST" });
+        toast(`Webhook answered HTTP ${r.status}`);
+      } catch (err) { toast(err.message); }
+    });
+  },
+
+  async settings(main) {
+    const d = await api("/settings");
+    const owner = me.role === "owner";
+    main.innerHTML = `
+      <h1>Settings</h1>
+      <p class="sub">${esc(d.note)}</p>
+      ${owner ? "" : emptyState("Owner only", "Only the owner account can change settings. You can see what is set below.")}
+      ${d.settings.map((s) => `<div class="panel">
+        <strong>${esc(s.label)}</strong>
+        <span class="badge ${s.set ? "ok" : "draft"}">${s.set ? "set" : "not set"}</span>
+        ${s.set ? `<span class="muted mono">${esc(s.masked)}</span> <span class="muted">from ${esc(s.source)}</span>` : ""}
+        <p class="sub" style="margin:6px 0 10px">${esc(s.help)}${s.updatedAt ? ` Last saved ${esc(fmtDate(s.updatedAt))} by ${esc(s.updatedBy || "")}.` : ""}</p>
+        ${owner ? `<div class="row">
+          <input class="grow" id="set-${s.key}" type="${s.secret ? "password" : "text"}"
+            placeholder="${s.secret ? (s.set ? "Paste a new value to replace it" : "Paste value here") : "Value"}"
+            value="${s.secret ? "" : esc(s.value || "")}" autocomplete="off">
+          <button class="btn btn-small" data-save="${s.key}">Save</button>
+          ${s.source === "dashboard" ? `<button class="btn-ghost btn-small" data-clear="${s.key}">Clear</button>` : ""}
+        </div>` : ""}
+      </div>`).join("")}`;
+    main.querySelectorAll("[data-save]").forEach((b) => b.addEventListener("click", async () => {
+      const key = b.dataset.save;
+      const value = document.querySelector(`#set-${key}`).value.trim();
+      if (!value) { toast("Paste a value first"); return; }
+      b.disabled = true;
+      try {
+        await api(`/settings/${key}`, { method: "PUT", body: { value } });
+        toast(`${key} saved — effective immediately`);
+        go("settings");
+      } catch (err) { toast(err.message); b.disabled = false; }
+    }));
+    main.querySelectorAll("[data-clear]").forEach((b) => b.addEventListener("click", async () => {
+      if (!confirm(`Clear ${b.dataset.clear}? It reverts to the env value if one exists.`)) return;
+      await api(`/settings/${b.dataset.clear}`, { method: "PUT", body: { value: "" } });
+      toast("Cleared"); go("settings");
+    }));
   },
 };
 

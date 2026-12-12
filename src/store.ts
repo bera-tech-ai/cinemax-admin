@@ -114,6 +114,8 @@ export interface OverviewStats {
   paymentsSuccess: number;
   paymentsFailed: number;
   appVersions: { version: string; users: number }[];
+  signups7d: number;
+  premiumExpiring7d: number;
 }
 
 export interface AnalyticsSummary {
@@ -123,6 +125,18 @@ export interface AnalyticsSummary {
   shares: number;
   opens7d: number;
   totalEvents: number;
+  topShared: { titleId: string; titleName: string; shares: number }[];
+  retention: { day1: number; day7: number; day30: number };
+}
+
+export interface RecentEvent {
+  kind: string;
+  userId: string | null;
+  titleId: string | null;
+  titleName: string | null;
+  query: string | null;
+  appVersion: string | null;
+  createdAt: string;
 }
 
 export interface ApiCustomer {
@@ -187,6 +201,7 @@ export interface Store {
   // Analytics + crashes (ingested from the app once it reports them)
   recordEvent(kind: string, userId: string | null, titleId: string | null, titleName: string | null, query: string | null, appVersion: string | null): Promise<void>;
   analytics(): Promise<AnalyticsSummary>;
+  recentEvents(minutes: number): Promise<RecentEvent[]>;
   recordCrash(appVersion: string | null, platform: string | null, message: string, stack: string | null): Promise<void>;
   listCrashes(): Promise<CrashReport[]>;
 

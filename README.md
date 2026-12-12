@@ -94,3 +94,20 @@ for the UI. Two store implementations behind one interface: Postgres
 (`cinemax_admin` schema) and in-memory fallback. Sessions are HMAC-signed
 HttpOnly cookies; passwords are scrypt-hashed; one-time codes are RFC 6238
 TOTP.
+
+## Settings inside the dashboard (2026-12-12)
+
+OneSignal REST API key, PayHero credentials, webhook URL and other runtime
+config are set in the dashboard's **Settings** section — encrypted
+(AES-256-GCM, key derived from `SESSION_SECRET`) in the database, masked in
+the UI, effective immediately with no redeploy. Env vars remain as fallback;
+a dashboard-saved value wins. Admin email/password stay in env.
+
+New sections: Devices (live OneSignal phone list: model, country, subscribed
+state, last active, app version + regions breakdown), Live now, Moderation,
+Automation (rules create ready-to-send drafts, never auto-send), Experiments /
+feature flags, Support inbox + FAQ editor, Fraud signals, Developer
+(changelog + webhook test), Collections with scheduling in Content.
+Collections, flags, changelog and FAQ are published to the app via
+`GET /api/app/config`. App ingestion ready: `POST /api/app/support`,
+`/api/app/report`, `/api/app/referral`, `/api/app/event`, `/api/app/crash`.

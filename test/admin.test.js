@@ -117,7 +117,7 @@ test("payment initiate records pending honestly without PayHero, callback grants
   }, false);
   assert.equal(init.status, 201);
   assert.equal(init.data.payment.status, "pending");
-  assert.match(init.data.note, /PayHero env vars are not set/);
+  assert.match(init.data.note, /PayHero is not set/);
 
   const cb = await call("/app/payments/callback", {
     method: "POST",
@@ -150,7 +150,7 @@ test("notification draft saves; send without OneSignal key is an honest 503, not
   const send = await call(`/notifications/${draft.data.notification.id}/send`, { method: "POST" });
   assert.equal(send.status, 503);
   assert.equal(send.data.notConfigured, true);
-  assert.match(send.data.error, /ONESIGNAL_REST_API_KEY is not set/);
+  assert.match(send.data.error, /OneSignal key is not set/);
 
   const history = await call("/notifications");
   assert.equal(history.data.history[0].status, "failed");
