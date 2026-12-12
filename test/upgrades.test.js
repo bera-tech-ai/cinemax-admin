@@ -232,3 +232,49 @@ test("dedupeDevices merges one phone's records, keeps different people apart", (
   assert.equal(phones.find((d) => d.id === "r-new").recordCount, 2);
   assert.equal(phones.filter((d) => d.subscribed).length, 3);
 });
+
+test("send path uses the dashboard-saved OneSignal key (not just env)", async () => {
+  // Regression: a failed history entry claimed the key was not set even
+  // though Settings had it. The send route must resolve credentials the
+  // same way Overview/Devices do — dashboard-saved value included.
+  await call("/settings/ONESIGNAL_REST_API_KEY", {
+    method: "PUT", body: { value: "dashboard-saved-key-7777" } });
+  const draft = await call("/notifications", {
+    method: "POST",
+    body: { title: "Cinemax v1.3.21 is out", body: "Update now", audience: "all" },
+  });
+  assert.equal(draft.status, 200);
+
+  const realFetch = global.fetch;
+  let seenAuth = null;
+  global.fetch = async (url, options = {}) => {
+    if (String(url).startsWith("https://onesignal.com/api/v1/notifications")) {
+      seenAuth = options.headers.Authorization;
+      return new Response(JSON.stringify({ id: "os-test-id" }),
+        { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return realFetch(url, options);
+  };
+  try {
+    const send = await call(`/notifications/${draft.data.notification.id}/send`,
+      { method: "POST" });
+    assert.equal(send.status, 200);
+    assert.equal(send.data.onesignalId, "os-test-id");
+    assert.equal(seenAuth, "Basic dashboard-saved-key-7777");
+  } finally {
+    global.fetch = realFetch;
+    await call("/settings/ONESIGNAL_REST_API_KEY", { method: "PUT", body: { value: "" } });
+  }
+  const history = await call("/notifications");
+  assert.equal(history.data.history[0].status, "sent");
+});
+
+test("SPA uses in-page two-tap confirm, never the native dialog", () => {
+  // Native confirm dialogs are auto-dismissed by automated browsers and
+  // suppressed in in-app browsers (WhatsApp) — "Send now" looked dead.
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const js = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
+  assert.ok(!js.includes("confirm("), "app.js must not call the native confirm dialog");
+  assert.match(js, /armConfirm\(b, "Tap again to send/);
+});

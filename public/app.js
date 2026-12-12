@@ -49,6 +49,31 @@ function toast(message) {
   toast._t = setTimeout(() => (el.hidden = true), 4200);
 }
 
+// In-page two-tap confirmation. The native confirm dialog is silently suppressed
+// (returns false, no dialog) by automated browsers and by in-app
+// browsers like WhatsApp's — which made "Send now" look dead. First tap
+// arms the button, second tap within 6s runs the action.
+function armConfirm(btn, armedLabel, action) {
+  btn.addEventListener("click", async () => {
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.dataset.label = btn.textContent;
+      btn.textContent = armedLabel;
+      btn.classList.add("btn-danger");
+      clearTimeout(btn._armT);
+      btn._armT = setTimeout(() => {
+        btn.dataset.armed = "";
+        btn.textContent = btn.dataset.label;
+        btn.classList.remove("btn-danger");
+      }, 6000);
+      return;
+    }
+    clearTimeout(btn._armT);
+    btn.dataset.armed = "";
+    await action(btn);
+  });
+}
+
 async function api(path, options = {}) {
   const res = await fetch("/api" + path, {
     headers: { "Content-Type": "application/json" },
@@ -273,11 +298,11 @@ const RENDER = {
         </tr>`).join("")}
       </table></div>`
       : emptyState("No payments yet", "Premium payments appear here once accounts and PayHero are live in the app. Failures and refunds will be listed with the same honesty — no totals are estimated.")}`;
-    main.querySelectorAll("[data-refund]").forEach((b) => b.addEventListener("click", async () => {
-      if (!confirm("Mark this payment refunded and revoke the user's premium? You still send the M-Pesa reversal manually.")) return;
-      const r = await api(`/money/${b.dataset.refund}/refund`, { method: "POST" });
-      toast(r.note); go("money");
-    }));
+    main.querySelectorAll("[data-refund]").forEach((b) =>
+      armConfirm(b, "Tap again: refund + revoke premium (M-Pesa reversal is manual)", async () => {
+        const r = await api(`/money/${b.dataset.refund}/refund`, { method: "POST" });
+        toast(r.note); go("money");
+      }));
   },
 
   async notifications(main) {
@@ -335,15 +360,16 @@ const RENDER = {
         toast("Draft saved"); go("notifications");
       } catch (err) { toast(err.message); }
     });
-    main.querySelectorAll("[data-send]").forEach((b) => b.addEventListener("click", async () => {
-      if (!confirm("Send this push notification now? This goes to real phones.")) return;
-      b.disabled = true;
-      try {
-        await api(`/notifications/${b.dataset.send}/send`, { method: "POST" });
-        toast("Push sent");
-      } catch (err) { toast(err.message); }
-      go("notifications");
-    }));
+    main.querySelectorAll("[data-send]").forEach((b) =>
+      armConfirm(b, "Tap again to send to real phones", async () => {
+        b.disabled = true;
+        b.textContent = "Sending…";
+        try {
+          await api(`/notifications/${b.dataset.send}/send`, { method: "POST" });
+          toast("Push sent");
+        } catch (err) { toast(err.message); }
+        go("notifications");
+      }));
   },
 
   async content(main) {
@@ -1016,11 +1042,11 @@ const RENDER = {
         go("settings");
       } catch (err) { toast(err.message); b.disabled = false; }
     }));
-    main.querySelectorAll("[data-clear]").forEach((b) => b.addEventListener("click", async () => {
-      if (!confirm(`Clear ${b.dataset.clear}? It reverts to the env value if one exists.`)) return;
-      await api(`/settings/${b.dataset.clear}`, { method: "PUT", body: { value: "" } });
-      toast("Cleared"); go("settings");
-    }));
+    main.querySelectorAll("[data-clear]").forEach((b) =>
+      armConfirm(b, "Tap again to clear", async () => {
+        await api(`/settings/${b.dataset.clear}`, { method: "PUT", body: { value: "" } });
+        toast("Cleared"); go("settings");
+      }));
   },
 };
 

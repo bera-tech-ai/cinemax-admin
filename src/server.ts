@@ -37,8 +37,17 @@ app.use(async (_req, _res, next) => {
   }
 });
 app.use("/api", buildRouter(store));
-app.use(express.static(join(__dirname, "..", "public")));
+app.use(
+  express.static(join(__dirname, "..", "public"), {
+    setHeaders: (res, path) => {
+      // The SPA shell must never be served stale after a deploy — a cached
+      // app.js once made fixed buttons look still-broken on the phone.
+      if (/\.(html|js|css)$/.test(path)) res.setHeader("Cache-Control", "no-cache");
+    },
+  })
+);
 app.get("*", (_req, res) => {
+  res.setHeader("Cache-Control", "no-cache");
   res.sendFile(join(__dirname, "..", "public", "index.html"));
 });
 
