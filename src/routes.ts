@@ -12,7 +12,7 @@ import {
   verifyTotp,
 } from "./auth";
 import { config, hasAdminLogin, hasDatabase } from "./config";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { getSetting, getSettings, listSettingStates, saveSetting } from "./settings";
 import { fetchManifest, runHealthChecks } from "./health";
 import { listDevices, sendPush, subscriberStats } from "./onesignal";
@@ -647,6 +647,24 @@ export function buildRouter(store: Store): Router {
           .map((f) => [String(f.key), { enabled: Boolean(f.enabled), rolloutPercent: Number(f.rolloutPercent ?? 100) }])),
         changelog, faq, supportEmail: supportEmail || null,
       });
+    })
+  );
+
+
+  // Internal only: cinemax-app server fetches the Bera API key Bera set in
+  // Settings. Guarded by CINEMAX_INTERNAL_SECRET; never in public config.
+  router.get(
+    "/internal/bera-api-key",
+    wrap(async (req, res) => {
+      const expected = config.internalSecret;
+      const given = String(req.headers["x-internal-secret"] || "");
+      const ok = Boolean(expected) && given.length === expected.length &&
+        timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+      if (!ok) { res.status(401).json({ error: "unauthorized" }); return; }
+      const key = await getSetting(store, "BERA_API_KEY");
+      if (!key) { res.status(503).json({ error: "bera_api_key_not_set" }); return; }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ key });
     })
   );
 

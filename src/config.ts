@@ -32,6 +32,10 @@ export const config = {
   payheroPassword: process.env.PAYHERO_PASSWORD || "",
   payheroChannelId: process.env.PAYHERO_CHANNEL_ID || "",
   publicUrl: (process.env.PUBLIC_URL || "").replace(/\/$/, ""),
+  // Bera API unlimited key (Movies+Sports+TV). Dashboard Settings value wins;
+  // env is fallback. Internal secret guards the app-server key endpoint.
+  beraApiKey: process.env.BERA_API_KEY || "",
+  internalSecret: process.env.CINEMAX_INTERNAL_SECRET || "",
 };
 
 export const hasDatabase = Boolean(config.databaseUrl);
